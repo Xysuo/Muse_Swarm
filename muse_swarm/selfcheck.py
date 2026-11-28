@@ -85,7 +85,6 @@ def _check_dirs(settings: Settings, result: CheckResult) -> None:
     bad = []
     for directory in (
         settings.data_dir,
-        settings.data_dir / "config",
         settings.data_dir / "data",
         settings.data_dir / "logs",
         settings.data_dir / "state",
@@ -134,10 +133,3 @@ def _check_config(settings: Settings, result: CheckResult) -> None:
     cache_parent = settings.token_cache_path.parent
     if cache_parent.is_dir():
         os.chmod(cache_parent, 0o700)
-
-
-def main() -> int:
-    result = run_checks()
-    for line in result.lines:
-        print(line)
-    return 1 if result.failures else 0

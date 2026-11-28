@@ -5,10 +5,11 @@ from __future__ import annotations
 import argparse
 import sys
 
-from muse_swarm.auth import Authenticator, AuthError, NeedsLogin
+from muse_swarm.auth import Authenticator, LoginError, NeedsLogin
 from muse_swarm.config import load_settings
 from muse_swarm.graph import GraphClient
 from muse_swarm.handler import Handler
+from muse_swarm.instance import InstanceLock
 from muse_swarm.logging_setup import configure_logging, get_logger
 from muse_swarm.poller import Poller
 from muse_swarm.secure import prepare_runtime_dirs
@@ -37,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
             return list_teams()
         if args.command == "run":
             return run_daemon()
-    except AuthError as exc:
+    except LoginError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     parser.print_help()
@@ -52,7 +53,7 @@ def login() -> int:
     authenticator = Authenticator(settings)
     try:
         authenticator.login_device_code()
-    except AuthError as exc:
+    except LoginError as exc:
         print(str(exc), file=sys.stderr)
         return 1
     graph = _graph(settings, authenticator)
@@ -110,6 +111,8 @@ def run_daemon() -> int:
     except NeedsLogin as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    lock = InstanceLock(settings.data_dir / "muse.lock")
+    lock.acquire()
     logger = get_logger()
     logger.info(
         "启动轮询，间隔 %ss，频道数 %s，数据目录 %s",
@@ -119,11 +122,17 @@ def run_daemon() -> int:
     )
     graph = _graph(settings, authenticator)
     state = StateStore(settings.state_path, timeout_seconds=settings.guard.thread_timeout_seconds)
-    handler = Handler(graph=graph, state=state, self_id="", guard=settings.guard)
+    handler = Handler(
+        graph=graph,
+        state=state,
+        self_id="",
+        guard=settings.guard,
+        owners=set(settings.owners),
+    )
     poller = Poller(settings, graph, handler, state)
     try:
         return poller.run()
-    except NeedsLogin as exc:
+    except (NeedsLogin, LoginError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 

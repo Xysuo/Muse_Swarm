@@ -80,6 +80,12 @@ def test_build_mention_message_graph_shape():
     assert html_to_text(html) == "请以下成员担任组员："
 
 
+def test_display_name_is_escaped_inside_the_at_tag():
+    html, mentions = build_mention_message("邀请", [{"id": "user-1", "displayName": "A & B"}])
+    assert '<at id="0">A &amp; B</at>' in html
+    assert mentions[0]["mentionText"] == "A & B"
+
+
 def test_normalize_member_uses_aad_user_id():
     member = normalize_member(
         {

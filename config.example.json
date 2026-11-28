@@ -3,8 +3,11 @@
   "tenant_id": "",
   "team_id": "",
   "channel_id": "",
+  "owners": [],
   "poll_interval_seconds": 15,
-  "message_page_size": 50,
+  "min_request_interval_seconds": 1,
+  "message_page_size": 20,
+  "recent_thread_limit": 10,
   "reply_scan_limit": 15,
   "reply_lookback_hours": 24,
   "guard": {

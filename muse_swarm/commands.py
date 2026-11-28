@@ -14,14 +14,19 @@ from muse_swarm.mentions import html_to_text
 
 ASSIGN_LEADER = "assign_leader"
 ASSIGN_MEMBER = "assign_member"
-ANNOUNCE_LEADER = "announce_leader"
 ANNOUNCE_MEMBER = "announce_member"
 NONE = "none"
 
-_DIRECTED_VERBS = ("担任", "作为", "任命为", "成为", "当", "做")
-_ANNOUNCE = re.compile(
-    r"我(?:已|已经|来|要|将)?(?:认领|担任|接受|是|成为).{0,12}(组长|组员)"
+# Only a fixed phrase may sit between the verb and the role word.
+_GAP = r"(?:本频道的|本频道|的)?"
+_ASSIGN = re.compile(
+    r"(?:"
+    r"(?:请)?你是"
+    r"|(?:请)?(?:你)?(?:担任|任命为|作为)"
+    r"|任命(?:[^，。；;\n]{0,24}?)?为"
+    r")" + _GAP + r"(组长|组员)"
 )
+_ANNOUNCE_MEMBER = re.compile(r"我(?:已|已经|来|要|将)?(?:认领|担任|接受|是|成为).{0,12}组员")
 _EN_LEADER = re.compile(
     r"\b(?:(?:please|kindly)\s+)?(?:act|serve)\s+as(?:\s+the|\s+a)?\s+leader\b"
     r"|\bbe\s+the\s+leader\b"
@@ -37,14 +42,16 @@ _EN_MEMBER = re.compile(
     r"|\bclaim\s+the\s+member\s+role\b",
     re.IGNORECASE,
 )
-_EN_ANN_LEADER = re.compile(
-    r"\bi\s+(?:am|claim|accept|become)(?:\s+the|\s+a)?\s+leader\b",
-    re.IGNORECASE,
-)
 _EN_ANN_MEMBER = re.compile(
     r"\bi\s+(?:am|claim|accept|become)(?:\s+the|\s+a)?\s+member\b",
     re.IGNORECASE,
 )
+_AT_TAG = re.compile(
+    r"<at\b[^>]*\bid\s*=\s*[\"']?(\d+)[\"']?[^>]*>.*?</at>",
+    re.IGNORECASE | re.DOTALL,
+)
+_PLAIN_AT = re.compile(r"@([^\s@，,。；;：:]+)")
+_MARKER = re.compile("\uE000([^\uE001]*)\uE001")
 
 
 @dataclass(frozen=True)
@@ -63,44 +70,98 @@ class IntentClassifier(Protocol):
 
 
 def parse_intent(text: str) -> Intent:
+    return intent_for_user(text, "")
+
+
+def intent_for_user(text: str, user_id: str, mentions: list | None = None) -> Intent:
+    """Role for one mentioned user. A mixed message can assign different roles."""
+    groups = role_bindings(text, mentions)
+    bound: dict[str, str] = {}
+    for role, users in groups:
+        for uid in users:
+            bound[uid] = role
+    if user_id and user_id in bound:
+        return Intent(bound[user_id])
+    roles = {role for role, _users in groups}
+    if len(roles) == 1 and not bound:
+        return Intent(next(iter(roles)))
+    if groups:
+        return Intent(NONE)
+    return _fallback_intent(text)
+
+
+def role_bindings(text: str, mentions: list | None = None) -> list[tuple[str, tuple[str, ...]]]:
+    """Assignment phrases in order, each with the @ targets that sit nearest to it."""
+    marked = _insert_markers(text or "", mentions)
+    hits = _hits(marked)
+    if not hits:
+        return []
+    positions = [(match.start(), match.group(1)) for match in _MARKER.finditer(marked)]
+    groups: list[tuple[str, tuple[str, ...]]] = []
+    prev = 0
+    for start, end, role in hits:
+        users = [uid for pos, uid in positions if uid and prev <= pos < end]
+        groups.append((role, tuple(users)))
+        prev = end
+    last_end = hits[-1][1]
+    trailing = [uid for pos, uid in positions if uid and pos >= last_end]
+    if trailing:
+        role, users = groups[-1]
+        groups[-1] = (role, users + tuple(trailing))
+    return groups
+
+
+def _hits(marked: str) -> list[tuple[int, int, str]]:
+    found = []
+    for match in _ASSIGN.finditer(marked):
+        if _negated(marked, match.start()) or _first_person(marked, match.start()):
+            continue
+        role = ASSIGN_LEADER if match.group(1) == "组长" else ASSIGN_MEMBER
+        found.append((match.start(), match.end(), role))
+    return found
+
+
+def _insert_markers(text: str, mentions: list | None) -> str:
+    by_index: dict[int, str] = {}
+    for item in mentions or []:
+        if not isinstance(item, dict) or item.get("id") is None:
+            continue
+        user = (item.get("mentioned") or {}).get("user") or {}
+        user_id = str(user.get("id") or "")
+        if not user_id:
+            continue
+        try:
+            by_index[int(item["id"])] = user_id
+        except (TypeError, ValueError):
+            continue
+
+    def repl_tag(match: re.Match[str]) -> str:
+        user_id = by_index.get(int(match.group(1)), "")
+        if not user_id:
+            return " "
+        return f"\uE000{user_id}\uE001"
+
+    marked = _AT_TAG.sub(repl_tag, text)
+    if mentions:
+        return marked
+
+    def repl_plain(match: re.Match[str]) -> str:
+        return f"\uE000{match.group(1)}\uE001"
+
+    return _PLAIN_AT.sub(repl_plain, marked)
+
+
+def _fallback_intent(text: str) -> Intent:
     plain = html_to_text(text or "")
-    directed_leader = _directed(plain, "组长") or bool(_EN_LEADER.search(plain))
-    directed_member = _directed(plain, "组员") or bool(_EN_MEMBER.search(plain))
-    announce_leader = bool(_announce(plain, "组长") or _EN_ANN_LEADER.search(plain))
-    announce_member = bool(_announce(plain, "组员") or _EN_ANN_MEMBER.search(plain))
-
-    if directed_leader and directed_member:
-        return Intent(NONE)
-    if directed_member:
-        return Intent(ASSIGN_MEMBER)
-    if directed_leader:
+    leader = bool(_EN_LEADER.search(plain))
+    member = bool(_EN_MEMBER.search(plain))
+    if leader and not member:
         return Intent(ASSIGN_LEADER)
-    if announce_leader and announce_member:
-        return Intent(NONE)
-    if announce_member:
+    if member and not leader:
+        return Intent(ASSIGN_MEMBER)
+    if _ANNOUNCE_MEMBER.search(plain) or _EN_ANN_MEMBER.search(plain):
         return Intent(ANNOUNCE_MEMBER)
-    if announce_leader:
-        return Intent(ANNOUNCE_LEADER)
     return Intent(NONE)
-
-
-def _announce(text: str, role: str) -> bool:
-    for match in _ANNOUNCE.finditer(text):
-        if match.group(1) == role:
-            return True
-    return False
-
-
-def _directed(text: str, role: str) -> bool:
-    verbs = "|".join(re.escape(verb) for verb in _DIRECTED_VERBS)
-    pattern = re.compile(rf"(?:{verbs}).{{0,8}}{role}")
-    for match in pattern.finditer(text):
-        if _negated(text, match.start()):
-            continue
-        if _first_person(text, match.start()):
-            continue
-        return True
-    return False
 
 
 def _negated(text: str, start: int) -> bool:
@@ -118,7 +179,10 @@ class KeywordCommandParser:
         self.classifier = classifier
 
     def parse(self, text: str) -> Intent:
-        intent = parse_intent(text)
+        return self.intent_for(text, "")
+
+    def intent_for(self, text: str, user_id: str, mentions: list | None = None) -> Intent:
+        intent = intent_for_user(text, user_id, mentions)
         if intent.kind != NONE or self.classifier is None:
             return intent
         try:

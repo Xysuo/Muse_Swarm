@@ -73,7 +73,7 @@ def build_mention_message(
         identity = person.get("userIdentityType") or "aadUser"
         if parts[-1] and not parts[-1].endswith(" "):
             parts.append(" ")
-        parts.append(f'<at id="{index}">{label}</at>')
+        parts.append(f'<at id="{index}">{escape_html(label)}</at>')
         mentions.append(
             {
                 "id": index,
@@ -102,6 +102,7 @@ def sender_of(message: dict[str, Any]) -> dict[str, str] | None:
     return {
         "id": user_id,
         "displayName": mention_label(user.get("displayName"), user_id),
+        "userIdentityType": str(user.get("userIdentityType") or ""),
     }
 
 

@@ -13,7 +13,7 @@ from muse_swarm.commands import (
     KeywordCommandParser,
 )
 from muse_swarm.config import GuardSettings
-from muse_swarm.graph import AuthError, RateLimitError, ServerError, TransientError
+from muse_swarm.graph import ClientError, GraphAuthError, RateLimitError, ServerError, TransientError
 from muse_swarm.guard import can_reopen, evaluate, lock_thread, record_notice, record_reply, reopen
 from muse_swarm.logging_setup import get_logger
 from muse_swarm.mentions import build_mention_message, mentions_user, sender_of
@@ -22,6 +22,7 @@ from muse_swarm.state import StateStore
 logger = get_logger()
 
 MENTION_LIMIT = 20
+_HUMAN_IDENTITIES = {"aadUser", "personalMicrosoftAccountUser"}
 
 
 class Handler:
@@ -33,12 +34,14 @@ class Handler:
         self_id: str,
         guard: GuardSettings | None = None,
         parser: KeywordCommandParser | None = None,
+        owners: set[str] | None = None,
     ) -> None:
         self.graph = graph
         self.state = state
         self.self_id = self_id
         self.guard = guard or GuardSettings()
         self.parser = parser or KeywordCommandParser()
+        self.owners = owners or set()
 
     def handle(
         self,
@@ -77,8 +80,8 @@ class Handler:
         html, mentions = build_mention_message(texts.DELIVERY_PREFIX, [peer], suffix=summary)
         decision = evaluate(thread, requester_id, now, self.guard)
         if decision.allow:
-            self.graph.send_reply(team_id, channel_id, root_id, html, mentions)
-            record_reply(thread, requester_id, now)
+            if self._send(team_id, channel_id, root_id, html, mentions):
+                record_reply(thread, requester_id, now)
         elif decision.send_notice:
             self._send_notice(team_id, channel_id, root_id, thread, decision.reason)
         lock_thread(thread, now)
@@ -100,7 +103,8 @@ class Handler:
 
         root_id = str(message.get("replyToId") or message.get("id"))
         text = ((message.get("body") or {}).get("content")) or ""
-        intent = self.parser.parse(text)
+        mentions = message.get("mentions") or []
+        intent = self.parser.intent_for(text, self.self_id, mentions)
         mentioned = mentions_user(message, self.self_id)
         logger.info(
             "处理消息 id=%s intent=%s mentioned=%s",
@@ -110,17 +114,20 @@ class Handler:
         )
 
         if intent.kind == ANNOUNCE_MEMBER and self.state.role_of(team_id, channel_id) == "leader":
-            if sender["id"] != self.self_id:
-                self.state.upsert_member(
-                    team_id,
-                    channel_id,
-                    sender["id"],
-                    sender["displayName"],
-                    "confirmed",
-                )
-                thread = self.state.thread(team_id, channel_id, root_id, now)
-                thread["last_activity"] = now.isoformat()
-                return "recorded_member"
+            status = self.state.member_status(team_id, channel_id, sender["id"])
+            if status not in ("invited", "confirmed"):
+                return "ignored_not_invited"
+            self.state.upsert_member(
+                team_id,
+                channel_id,
+                sender["id"],
+                sender["displayName"],
+                "confirmed",
+            )
+            thread = self.state.thread(team_id, channel_id, root_id, now)
+            thread["last_activity"] = now.isoformat()
+            self.state.save()
+            return "recorded_member"
 
         if not mentioned:
             return "ignored_not_mentioned"
@@ -131,6 +138,13 @@ class Handler:
             reopen(thread, now)
 
         if intent.kind == ASSIGN_LEADER:
+            if not self._leader_allowed(sender):
+                logger.warning(
+                    "拒绝非授权用户指派组长 id=%s identity=%s",
+                    sender["id"],
+                    sender.get("userIdentityType") or "",
+                )
+                return "ignored_not_owner"
             self._remember_requester(thread, sender)
             return self._claim_leader(team_id, channel_id, root_id, thread, sender, now)
         if intent.kind == ASSIGN_MEMBER:
@@ -156,15 +170,19 @@ class Handler:
             now=now,
         )
         self._remember_requester(thread, sender)
+        self.state.save()
         try:
-            members = self.graph.list_members(team_id)
+            members = self.graph.list_members(team_id, channel_id)
             fetch_failed = False
-        except (RateLimitError, ServerError, AuthError, TransientError):
-            raise
-        except Exception as exc:
-            logger.warning("拉取团队成员失败: %s", exc)
+        except ClientError as exc:
+            if exc.status in (403, 404):
+                logger.error("%s", texts.MEMBER_FORBIDDEN)
+            else:
+                logger.warning("拉取频道成员失败: %s", exc)
             members = []
             fetch_failed = True
+        except (RateLimitError, ServerError, GraphAuthError, TransientError):
+            raise
 
         known = self.state.member_ids(team_id, channel_id)
         newcomers = []
@@ -201,6 +219,7 @@ class Handler:
                     "invited",
                     user_identity_type=member.get("userIdentityType") or "aadUser",
                 )
+            self.state.save()
         return "claimed_leader"
 
     def _claim_member(
@@ -222,6 +241,7 @@ class Handler:
         channel["invited_by"] = sender["id"]
         if not thread.get("requester_id"):
             self._remember_requester(thread, sender)
+        self.state.save()
         if already:
             html, mentions = build_mention_message(texts.MEMBER_ALREADY, [])
         else:
@@ -251,8 +271,28 @@ class Handler:
             else:
                 logger.info("线程 %s 已停止回复：%s", root_id, decision.reason)
             return False
-        self.graph.send_reply(team_id, channel_id, root_id, html, mentions)
+        if not self._send(team_id, channel_id, root_id, html, mentions):
+            return False
         record_reply(thread, peer_id, now)
+        self.state.save()
+        return True
+
+    def _send(
+        self,
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        html: str,
+        mentions: list[dict[str, Any]],
+    ) -> bool:
+        try:
+            self.graph.send_reply(team_id, channel_id, root_id, html, mentions)
+        except ClientError as exc:
+            if exc.status in (403, 404):
+                logger.error("%s root=%s", texts.SEND_FORBIDDEN, root_id)
+                self.state.save()
+                return False
+            raise
         return True
 
     def _send_notice(
@@ -265,9 +305,19 @@ class Handler:
     ) -> None:
         notice = texts.NOTICES.get(reason, texts.NOTICE_MAX_REPLIES)
         html, mentions = build_mention_message(notice, [])
-        self.graph.send_reply(team_id, channel_id, root_id, html, mentions)
+        if not self._send(team_id, channel_id, root_id, html, mentions):
+            return
         record_notice(thread, reason)
+        self.state.save()
         logger.info("线程 %s 已发送一次上限说明：%s", root_id, reason)
+
+    def _leader_allowed(self, sender: dict[str, str]) -> bool:
+        identity = sender.get("userIdentityType") or ""
+        if identity and identity not in _HUMAN_IDENTITIES:
+            return False
+        if self.owners and sender["id"] not in self.owners:
+            return False
+        return True
 
     @staticmethod
     def _remember_requester(thread: dict[str, Any], sender: dict[str, str]) -> None:

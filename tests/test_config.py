@@ -26,6 +26,7 @@ def test_env_overrides_file(tmp_path, monkeypatch):
     monkeypatch.setenv("MUSE_CHANNEL_ID", "channel-env")
     monkeypatch.delenv("MUSE_TENANT_ID", raising=False)
     monkeypatch.delenv("MUSE_POLL_INTERVAL", raising=False)
+    monkeypatch.delenv("MUSE_OWNERS", raising=False)
     settings = load_settings(path)
     assert settings.client_id == "from-env"
     assert settings.tenant_id == "tenant-file"
@@ -33,6 +34,7 @@ def test_env_overrides_file(tmp_path, monkeypatch):
     assert settings.poll_interval_seconds == 5
     assert settings.guard.max_replies_per_thread == 3
     assert "ChannelMessage.Send" in settings.scopes
+    assert "ChannelMember.Read.All" in settings.scopes
     assert "offline_access" not in settings.scopes
 
 
@@ -55,5 +57,27 @@ def test_channels_list_used_when_env_pair_absent(tmp_path, monkeypatch):
     monkeypatch.delenv("MUSE_CHANNEL_ID", raising=False)
     monkeypatch.delenv("MUSE_CLIENT_ID", raising=False)
     monkeypatch.delenv("MUSE_TENANT_ID", raising=False)
+    monkeypatch.delenv("MUSE_OWNERS", raising=False)
     settings = load_settings(path)
     assert [item.team_id for item in settings.channels] == ["t1", "t2"]
+    assert settings.message_page_size == 20
+    assert settings.min_request_interval_seconds == 1
+    assert settings.owners == ()
+
+
+def test_owners_and_page_size_are_clamped(tmp_path, monkeypatch):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps({"client_id": "c", "tenant_id": "t", "message_page_size": 5, "owners": ["a", " b "]}),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MUSE_OWNERS", raising=False)
+    monkeypatch.delenv("MUSE_TEAM_ID", raising=False)
+    monkeypatch.delenv("MUSE_CHANNEL_ID", raising=False)
+    settings = load_settings(path)
+    assert settings.message_page_size == 20
+    assert settings.owners == ("a", "b")
+    monkeypatch.setenv("MUSE_OWNERS", "owner-1, owner-2")
+    assert load_settings(path).owners == ("owner-1", "owner-2")
+    path.write_text(json.dumps({"message_page_size": 80}), encoding="utf-8")
+    assert load_settings(path).message_page_size == 50

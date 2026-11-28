@@ -20,6 +20,7 @@ SCOPES = [
     "Channel.ReadBasic.All",
     "Team.ReadBasic.All",
     "TeamMember.Read.All",
+    "ChannelMember.Read.All",
 ]
 
 MIN_POLL_SECONDS = 5
@@ -53,6 +54,9 @@ class Settings:
     graph_base: str = "https://graph.microsoft.com/v1.0"
     authority_host: str = "https://login.microsoftonline.com"
     startup_skew_seconds: int = 120
+    owners: tuple[str, ...] = ()
+    min_request_interval_seconds: float = 0
+    recent_thread_limit: int = 10
 
     @property
     def scopes(self) -> list[str]:
@@ -105,6 +109,28 @@ def _positive_int(value: object, default: int, minimum: int = 1) -> int:
     return max(minimum, number)
 
 
+def _non_negative_float(value: object, default: float) -> float:
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, number)
+
+
+def _clamp_page_size(value: object) -> int:
+    return min(50, max(20, _positive_int(value, 20)))
+
+
+def _owners_from(raw: dict) -> tuple[str, ...]:
+    env = os.environ.get("MUSE_OWNERS")
+    if env is not None and env.strip():
+        return tuple(part.strip() for part in env.split(",") if part.strip())
+    found = raw.get("owners") or []
+    if not isinstance(found, list):
+        return ()
+    return tuple(str(item).strip() for item in found if str(item).strip())
+
+
 def _positive_float(value: object, default: float, minimum: float) -> float:
     try:
         number = float(value)  # type: ignore[arg-type]
@@ -153,6 +179,7 @@ def load_settings(path: Path | None = None) -> Settings:
     ).expanduser()
 
     channels = _channels_from(raw)
+    owners = _owners_from(raw)
     poll = _positive_float(
         os.environ.get("MUSE_POLL_INTERVAL") or raw.get("poll_interval_seconds"),
         15,
@@ -163,12 +190,15 @@ def load_settings(path: Path | None = None) -> Settings:
         tenant_id=(os.environ.get("MUSE_TENANT_ID") or raw.get("tenant_id") or "").strip(),
         channels=channels,
         poll_interval_seconds=poll,
-        message_page_size=_positive_int(raw.get("message_page_size"), 50),
+        message_page_size=_clamp_page_size(raw.get("message_page_size")),
         reply_scan_limit=_positive_int(raw.get("reply_scan_limit"), 15),
         reply_lookback_hours=_positive_int(raw.get("reply_lookback_hours"), 24),
         data_dir=data_dir,
         config_path=config_path,
         guard=guard,
+        owners=owners,
+        min_request_interval_seconds=_non_negative_float(raw.get("min_request_interval_seconds"), 1),
+        recent_thread_limit=_positive_int(raw.get("recent_thread_limit"), 10),
     )
 
 

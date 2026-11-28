@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from muse_swarm.graph import (
-    AuthError,
+    GraphAuthError,
     ClientError,
     GraphClient,
     RateLimitError,
@@ -116,8 +116,8 @@ def test_client_error_does_not_retry_and_auth_failure_stops():
     )
     try:
         graph.get_me()
-        raise AssertionError("expected AuthError")
-    except AuthError as exc:
+        raise AssertionError("expected GraphAuthError")
+    except GraphAuthError as exc:
         assert exc.status == 401
 
 
@@ -143,3 +143,54 @@ def test_rate_limit_eventually_raises():
         raise AssertionError("expected RateLimitError")
     except RateLimitError as exc:
         assert exc.retry_after == 1
+
+
+def test_401_after_server_error_still_refreshes():
+    tokens = []
+    graph, _session = client(
+        [
+            FakeResponse(500, {"error": {"code": "x", "message": "down"}}),
+            FakeResponse(401, {"error": {"code": "InvalidAuthenticationToken", "message": "expired"}}),
+            FakeResponse(200, {"id": "me"}),
+        ],
+        [],
+        tokens,
+    )
+    assert graph.get_me()["id"] == "me"
+    assert tokens == [False, False, True]
+
+
+def test_next_link_must_stay_on_graph():
+    graph, session = client(
+        [
+            FakeResponse(200, {"value": [{"id": "a"}], "@odata.nextLink": "https://evil.example/steal"}),
+            FakeResponse(200, {"value": [{"id": "b"}]}),
+        ],
+        [],
+        [],
+    )
+    assert [item["id"] for item in graph._paged("/me/joinedTeams", limit_pages=2)] == ["a"]
+    assert len(session.calls) == 1
+
+    graph, session = client(
+        [
+            FakeResponse(
+                200,
+                {
+                    "value": [{"id": "a"}],
+                    "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/joinedTeams?$skiptoken=1",
+                },
+            ),
+            FakeResponse(200, {"value": [{"id": "b"}]}),
+        ],
+        [],
+        [],
+    )
+    assert [item["id"] for item in graph._paged("/me/joinedTeams", limit_pages=2)] == ["a", "b"]
+    assert len(session.calls) == 2
+
+
+def test_list_members_uses_channel_endpoint():
+    graph, session = client([FakeResponse(200, {"value": []})], [], [])
+    assert graph.list_members("team", "channel") == []
+    assert session.calls[0][1].endswith("/teams/team/channels/channel/members")

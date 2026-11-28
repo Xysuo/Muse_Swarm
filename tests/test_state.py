@@ -1,4 +1,5 @@
-from datetime import datetime, timezone
+import logging
+from datetime import datetime, timedelta, timezone
 
 from muse_swarm import state as state_module
 from muse_swarm.state import StateStore
@@ -41,3 +42,22 @@ def test_processed_ids_are_capped(tmp_path, monkeypatch):
     assert store.is_processed("id-0") is False
     assert store.is_processed("id-4") is True
     assert len(store.data["processed"]) == 3
+
+
+def test_recent_threads_are_capped_newest_first(tmp_path):
+    store = StateStore(tmp_path / "state.json")
+    for index in range(12):
+        thread = store.thread("team", "channel", f"r{index}", NOW)
+        thread["last_activity"] = (NOW - timedelta(minutes=index)).isoformat()
+    assert store.recent_thread_ids("team", "channel", NOW, 24, limit=10) == [f"r{index}" for index in range(10)]
+
+
+def test_corrupt_state_is_backed_up(tmp_path, caplog):
+    path = tmp_path / "state.json"
+    path.write_text("{", encoding="utf-8")
+    logging.getLogger("muse_swarm").propagate = True
+    caplog.set_level(logging.ERROR, logger="muse_swarm")
+    store = StateStore(path)
+    assert store.data["channels"] == {}
+    assert (tmp_path / "state.json.bad").read_text(encoding="utf-8") == "{"
+    assert "损坏" in caplog.text

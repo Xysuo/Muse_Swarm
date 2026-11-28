@@ -20,6 +20,10 @@ NOTICE_TIMEOUT = "本会话已超时，暂停自动回复。如需继续，请�
 
 DELIVERY_PREFIX = "本线程已收口交付。"
 
+CHANNEL_READ_DENIED = "无法读取频道消息。请检查管理员是否已同意 ChannelMessage.Read.All，以及本账号是否为该团队成员。"
+SEND_FORBIDDEN = "发送消息被拒绝。角色已保留。请检查管理员是否已同意 ChannelMessage.Send。"
+MEMBER_FORBIDDEN = "拉取频道成员被拒绝。角色已保留。请检查管理员是否已同意 ChannelMember.Read.All，以及本账号是否在团队中。"
+
 NOTICES = {
     "max_replies": NOTICE_MAX_REPLIES,
     "pingpong": NOTICE_PINGPONG,

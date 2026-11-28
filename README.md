@@ -11,7 +11,7 @@
 3. 登录成功后立刻调用 Graph `/me` 验活。
 4. 后台大约每 15 秒轮询一个团队频道的消息和回复，按消息 id 去重，静默刷新令牌。遇到 429 按 `Retry-After` 等待，遇到 5xx 指数退避。
 5. 只处理 Graph `mentions` 里真正点到自己的消息，忽略自己发出的消息。
-6. 人类 @ 本账号说「在本频道担任组长」后，本机记下该频道的组长身份，拉取团队成员，排除自己和下单的人，在同一条 thread 里用结构化 mention 邀请其他人当组员。
+6. 人类 @ 本账号说「在本频道担任组长」后，本机记下该频道的组长身份，拉取频道成员，排除自己和下单的人，在同一条 thread 里用结构化 mention 邀请其他人当组员。指派组长的人必须是人类；若配置了 `owners`，还得在这份名单里。组员名单只收下已经被邀请过的人。
 7. 本账号被 @ 并被要求担任组员时，在同一条 thread 回复认领。担任组长时，看到对方的认领声明就把对方记入组员名单，并且不再回帖。
 8. 每条 thread（团队 + 频道 + 根消息）单独计数：回复轮次、同一对参与者的来回次数、超时、收口锁定。超限最多再发一条说明，然后沉默。最初下单人再次 @，才会重新打开。
 
@@ -24,7 +24,6 @@ scripts/muse.sh      login / teams / start / stop / status
 config.example.json  配置模板
 tests/               不访问真实租户的单元测试
 var/                 运行时目录（不入库）
-  config/            预留
   data/              令牌缓存
   logs/              日志
   state/             已处理消息、角色、thread
@@ -46,7 +45,8 @@ var/                 运行时目录（不入库）
    - `Channel.ReadBasic.All`
    - `Team.ReadBasic.All`
    - `TeamMember.Read.All`
-7. 点击 **代表租户授予管理员同意**。`ChannelMessage.Read.All` 权限较高，普通用户同意不够。多租户应用有时还需要 Microsoft 对受保护 API 的额外审批；单租户且管理员已同意时，一般可以先跑起来。
+   - `ChannelMember.Read.All`
+7. 点击 **代表租户授予管理员同意**。`ChannelMessage.Read.All` 和 `ChannelMember.Read.All` 都需要管理员同意，普通用户点同意不够。多租户应用有时还需要 Microsoft 对受保护 API 的额外审批；单租户且管理员已同意时，一般可以先跑起来。已经授过权的应用，补上 `ChannelMember.Read.All` 之后要再点一次管理员同意。
 8. `offline_access` 不用写进配置。MSAL 会自己加上，用来静默刷新。
 
 登录时使用的 Microsoft 365 账号必须已经是目标团队的成员，否则读不到频道消息。
@@ -66,9 +66,12 @@ chmod 600 config.json
 | `tenant_id` | 目录(租户) ID。也可用 `MUSE_TENANT_ID`。单租户不要填 `common` |
 | `team_id` | 团队 ID。也可用 `MUSE_TEAM_ID` |
 | `channel_id` | 频道 ID，形如 `19:...@thread.tacv2`。也可用 `MUSE_CHANNEL_ID` |
-| `poll_interval_seconds` | 轮询间隔，默认 15，最小 5。也可用 `MUSE_POLL_INTERVAL` |
-| `message_page_size` | 每次拉取的根消息条数，默认 50 |
-| `reply_scan_limit` | 每轮额外拉取回复的最近根消息数，默认 15 |
+| `owners` | 允许指派组长的用户 id，逗号或 JSON 数组。也可用 `MUSE_OWNERS`。留空时不限制人类；生产环境应填上 |
+| `poll_interval_seconds` | 轮询间隔，默认 15，最小 5，另加最多 3 秒随机抖动。也可用 `MUSE_POLL_INTERVAL` |
+| `min_request_interval_seconds` | 同一频道两次 Graph 读取之间的间隔，默认 1，用来贴近每秒 1 次的频道消息限额 |
+| `message_page_size` | 每次拉取的根消息条数，只取一页，限制在 20 到 50 |
+| `recent_thread_limit` | 本机参与过、继续拉回复的 thread 上限，默认 10 |
+| `reply_scan_limit` | 每轮按游标额外拉取回复的根消息数，默认 15 |
 | `reply_lookback_hours` | 本机已经参与过的 thread，在多少小时内继续扫描回复，默认 24 |
 | `guard.max_replies_per_thread` | 每条 thread 本机最多发多少条回复，默认 12 |
 | `guard.max_pingpong` | 本机对同一个对话人最多回复多少次，默认 4 |
@@ -141,7 +144,7 @@ bash scripts/muse.sh check        # 再跑一次自检
 
 组长看到这类第一人称认领（「我已认领……组员」）后，把发言人记为已确认组员，**不再回复**，避免两条 Muse 对刷。
 
-组长和组员同时被说中、或出现「不要担任组长」这类否定句时，程序不动作。关键词规则盖不住的句子会交给可选的分类器；默认没有分类器。之后要接 LLM，实现 `IntentClassifier.classify(text) -> Intent` 并传给 `KeywordCommandParser` 即可。关键词已经认出的句子不会被分类器改写。
+动词和角色之间只允许「本频道的」「本频道」或「的」。`@A 担任组长，@B @C 担任组员` 会按每个 @ 就近的角色词分别认领。同一句里两个角色却对不上具体的人，或出现「不要担任组长」「汇报给组长」这类句子时，程序不动作。关键词规则盖不住的句子会交给可选的分类器；默认没有分类器。之后要接 LLM，实现 `IntentClassifier.classify(text) -> Intent` 并传给 `KeywordCommandParser` 即可。关键词已经认出的句子不会被分类器改写。
 
 ## 防循环
 
@@ -172,12 +175,13 @@ bash scripts/muse.sh check        # 再跑一次自检
 ## 当前限制
 
 - 只做身份认领，不会拆任务、不会执行外部工作、也不会自动汇总交付。
-- 每轮只为最近 `reply_scan_limit` 条根消息，以及本机 24 小时内参与过的 thread 拉回复。更老、且本机没参与过的回复里的 @ 会暂时看不到。
-- 意图靠关键词（中文：组长 / 组员；英文：leader / member）。一句里又让当组长又让当组员时直接忽略。
-- 团队成员来自 `GET /teams/{id}/members`，用的是 Azure AD `userId`，不是成员关系 id。没有 `userId` 的成员会被跳过。
+- 根消息每轮只拉一页。回复只拉 `lastModifiedDateTime` 晚于游标的根消息，以及本机最近参与、仍在回看窗口内的 thread（有上限）。更老、且本机没参与过的回复里的 @ 会暂时看不到。
+- 意图靠关键词（中文：组长 / 组员；英文：leader / member），并且绑到每个 @ 对象就近的角色词。对不上具体的人时，一句里同时出现两个角色会直接忽略。
+- 频道成员来自 `GET /teams/{team-id}/channels/{channel-id}/members`，用的是 Azure AD `userId`，不是成员关系 id。没有 `userId` 的成员会被跳过。
+- 启动时会先读每个配置频道。读到 403 或 404 会直接退出，并提示检查管理员同意和团队成员身份，不会打印就绪。
 - 单次邀请最多 @ 20 人，多出来的会分成下一条回复。
 - `Retry-After` 最长按 15 分钟计，避免异常响应把头挂住。
-- 进程在「Graph 已接受回复、状态还没写盘」的瞬间崩溃时，重启有可能把同一条认领再发一次。正常停机不会。
+- 每成功发出一条邀请就写盘。发送被永久拒绝时保留已经记下的角色。429 重试不会把已经邀请过的人再 @ 一遍。
 - 需要本机能访问 `login.microsoftonline.com` 和 `graph.microsoft.com`。
 
 ## 后续

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import random
 import signal
+import sys
 import time
 from datetime import datetime, timezone
 from typing import Any
 
 from muse_swarm import texts
+from muse_swarm.auth import LoginError, NeedsLogin
 from muse_swarm.config import Settings
-from muse_swarm.graph import AuthError, ClientError, RateLimitError, ServerError, TransientError
+from muse_swarm.graph import ClientError, GraphAuthError, RateLimitError, ServerError, TransientError
 from muse_swarm.guard import parse_dt
 from muse_swarm.handler import Handler
 from muse_swarm.logging_setup import get_logger, redact
@@ -17,10 +20,27 @@ from muse_swarm.logging_setup import get_logger, redact
 logger = get_logger()
 
 
+class ChannelAccessError(Exception):
+    def __init__(self, team_id: str, channel_id: str, status: int) -> None:
+        self.team_id = team_id
+        self.channel_id = channel_id
+        self.status = status
+        super().__init__(
+            f"{texts.CHANNEL_READ_DENIED} team={team_id} channel={channel_id} HTTP {status}"
+        )
+
+
+def poll_delay(base: float, unit: float | None = None) -> float:
+    spread = min(3.0, max(0.0, base) * 0.25)
+    if unit is None:
+        unit = random.random()
+    return base + spread * unit
+
+
 def backoff_seconds(exc: Exception, attempt: int) -> float:
     if isinstance(exc, RateLimitError):
         return max(1.0, float(exc.retry_after))
-    if isinstance(exc, (ServerError, TransientError, AuthError)):
+    if isinstance(exc, (ServerError, TransientError, GraphAuthError)):
         return float(min(2 ** max(attempt, 0), 120))
     return float(min(2 ** max(attempt, 0), 60))
 
@@ -53,6 +73,7 @@ class Poller:
         self.handler = handler
         self.state = state
         self._stop = False
+        self._last_graph = 0.0
 
     def stop(self) -> None:
         self._stop = True
@@ -60,12 +81,30 @@ class Poller:
     def run(self, sleeper: Any = None) -> int:
         sleep = sleeper or time.sleep
         self._install_signals()
-        me = self.graph.get_me()
+        try:
+            me = self._load_me(sleep)
+        except (NeedsLogin, LoginError) as exc:
+            print(str(exc), file=sys.stderr)
+            logger.error("需要重新登录：%s", exc)
+            return 1
+        except (TransientError, ServerError) as exc:
+            print(f"无法连接 Graph：{exc}", file=sys.stderr)
+            return 1
         self.handler.self_id = str(me.get("id") or self.handler.self_id)
         display = me.get("displayName") or me.get("userPrincipalName") or self.handler.self_id
         logger.info("已登录 %s (%s)", display, self.handler.self_id)
         now = datetime.now(timezone.utc)
         self.state.ensure_ignore_before(now, self.settings.startup_skew_seconds)
+        try:
+            self._probe_channels()
+        except ChannelAccessError as exc:
+            print(str(exc), file=sys.stderr)
+            logger.error("%s", exc)
+            return 1
+        except (NeedsLogin, LoginError) as exc:
+            print(str(exc), file=sys.stderr)
+            logger.error("需要重新登录：%s", exc)
+            return 1
         print(texts.READY_MESSAGE, flush=True)
         logger.info(texts.READY_MESSAGE)
         attempt = 0
@@ -73,7 +112,15 @@ class Poller:
             try:
                 self.poll_once()
                 attempt = 0
-                self._sleep(sleep, self.settings.poll_interval_seconds)
+                self._sleep(sleep, poll_delay(self.settings.poll_interval_seconds))
+            except (NeedsLogin, LoginError) as exc:
+                print(f"{exc}", file=sys.stderr)
+                logger.error("需要重新登录：%s", exc)
+                return 1
+            except ChannelAccessError as exc:
+                print(str(exc), file=sys.stderr)
+                logger.error("%s", exc)
+                return 1
             except Exception as exc:
                 wait = backoff_seconds(exc, attempt)
                 logger.warning("轮询失败，将在 %.0f 秒后重试：%s", wait, redact(str(exc)))
@@ -89,31 +136,77 @@ class Poller:
             handled += self._poll_channel(channel.team_id, channel.channel_id, now)
         return handled
 
+    def _load_me(self, sleep: Any) -> dict[str, Any]:
+        last: Exception | None = None
+        for attempt in range(3):
+            try:
+                return self.graph.get_me()
+            except (NeedsLogin, LoginError):
+                raise
+            except (TransientError, ServerError) as exc:
+                last = exc
+                if attempt >= 2:
+                    raise
+                sleep(min(2 ** attempt, 4))
+        raise TransientError(str(last or "get_me failed"))
+
+    def _probe_channels(self) -> None:
+        for channel in self.settings.channels:
+            self._pace()
+            try:
+                self.graph.list_messages(channel.team_id, channel.channel_id, top=1)
+            except ClientError as exc:
+                if exc.status in (403, 404):
+                    raise ChannelAccessError(channel.team_id, channel.channel_id, exc.status) from exc
+                raise
+
     def _poll_channel(self, team_id: str, channel_id: str, now: datetime) -> int:
-        roots = self.graph.list_messages(team_id, channel_id, top=self.settings.message_page_size)
+        self._pace()
+        try:
+            roots = self.graph.list_messages(team_id, channel_id, top=self.settings.message_page_size)
+        except ClientError as exc:
+            if exc.status in (403, 404):
+                raise ChannelAccessError(team_id, channel_id, exc.status) from exc
+            raise
+        cursor = self.state.reply_cursor(team_id, channel_id)
+        baseline = self.state.ignore_before()
         scan_ids: list[str] = []
         seen: set[str] = set()
+        newest = cursor
         for root in roots:
             root_id = str(root.get("id") or "")
+            modified = parse_dt(root.get("lastModifiedDateTime") or root.get("createdDateTime"))
+            if modified is not None and (newest is None or modified > newest):
+                newest = modified
             if not root_id or root_id in seen:
                 continue
+            if not _needs_replies(modified, cursor, baseline):
+                continue
             if len(scan_ids) >= self.settings.reply_scan_limit:
-                break
+                continue
             scan_ids.append(root_id)
             seen.add(root_id)
         for root_id in self.state.recent_thread_ids(
-            team_id, channel_id, now, self.settings.reply_lookback_hours
+            team_id,
+            channel_id,
+            now,
+            self.settings.reply_lookback_hours,
+            limit=self.settings.recent_thread_limit,
         ):
-            if root_id not in seen:
+            if root_id not in seen and len(scan_ids) < self.settings.reply_scan_limit + self.settings.recent_thread_limit:
                 scan_ids.append(root_id)
                 seen.add(root_id)
 
         messages = list(roots)
         for root_id in scan_ids:
+            self._pace()
             try:
                 messages.extend(self.graph.list_replies(team_id, channel_id, root_id))
             except ClientError as exc:
                 logger.warning("读取回复失败 root=%s %s", root_id, exc)
+        if newest is not None and newest != cursor:
+            self.state.set_reply_cursor(team_id, channel_id, newest)
+            self.state.save()
         pending = select_pending(
             messages,
             processed=self.state.processed_ids(),
@@ -125,18 +218,23 @@ class Poller:
                 self.handler.handle(message, team_id, channel_id, now=now)
             except ClientError as exc:
                 logger.warning("消息处理失败 id=%s %s", message.get("id"), exc)
-                self.state.reload()
-                self.state.mark_processed(str(message.get("id") or ""), message.get("createdDateTime"))
-                self.state.save()
-            except (RateLimitError, ServerError, AuthError, TransientError):
-                self.state.reload()
-                raise
-            except Exception:
-                self.state.reload()
-                raise
+                message_id = str(message.get("id") or "")
+                if message_id and not self.state.is_processed(message_id):
+                    self.state.mark_processed(message_id, message.get("createdDateTime"))
+                    self.state.save()
             else:
                 handled += 1
         return handled
+
+    def _pace(self) -> None:
+        gap = float(self.settings.min_request_interval_seconds or 0)
+        if gap <= 0:
+            return
+        now = time.monotonic()
+        wait = gap - (now - self._last_graph)
+        if wait > 0:
+            time.sleep(wait)
+        self._last_graph = time.monotonic()
 
     def _install_signals(self) -> None:
         def _handle(signum: int, _frame: Any) -> None:
@@ -152,3 +250,17 @@ class Poller:
             step = min(0.5, remaining)
             sleeper(step)
             remaining -= step
+
+
+def _needs_replies(
+    modified: datetime | None,
+    cursor: datetime | None,
+    baseline: datetime | None,
+) -> bool:
+    if cursor is not None:
+        return modified is not None and modified > cursor
+    if modified is None:
+        return True
+    if baseline is not None and modified < baseline:
+        return False
+    return True

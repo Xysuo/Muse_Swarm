@@ -35,5 +35,5 @@ def secure_write_text(path: Path, text: str) -> None:
 
 def prepare_runtime_dirs(data_dir: Path) -> None:
     ensure_private_dir(data_dir)
-    for name in ("config", "data", "logs", "state"):
+    for name in ("data", "logs", "state"):
         ensure_private_dir(data_dir / name)

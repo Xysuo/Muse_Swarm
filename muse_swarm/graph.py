@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 import requests
 
@@ -35,7 +36,7 @@ class ServerError(GraphError):
     pass
 
 
-class AuthError(GraphError):
+class GraphAuthError(GraphError):
     pass
 
 
@@ -95,21 +96,24 @@ class GraphClient:
     def list_channels(self, team_id: str) -> list[dict[str, Any]]:
         return self._paged(f"/teams/{team_id}/channels")
 
-    def list_messages(self, team_id: str, channel_id: str, top: int = 50) -> list[dict[str, Any]]:
+    def list_messages(self, team_id: str, channel_id: str, top: int = 20) -> list[dict[str, Any]]:
+        page = max(1, min(int(top), 50))
         return self._paged(
             f"/teams/{team_id}/channels/{channel_id}/messages",
-            params={"$top": str(top)},
+            params={"$top": str(page)},
+            limit_pages=1,
         )
 
     def list_replies(self, team_id: str, channel_id: str, root_id: str) -> list[dict[str, Any]]:
         return self._paged(
-            f"/teams/{team_id}/channels/{channel_id}/messages/{root_id}/replies"
+            f"/teams/{team_id}/channels/{channel_id}/messages/{root_id}/replies",
+            limit_pages=1,
         )
 
-    def list_members(self, team_id: str) -> list[dict[str, str]]:
+    def list_members(self, team_id: str, channel_id: str) -> list[dict[str, str]]:
         people: list[dict[str, str]] = []
         seen: set[str] = set()
-        for raw in self._paged(f"/teams/{team_id}/members"):
+        for raw in self._paged(f"/teams/{team_id}/channels/{channel_id}/members", limit_pages=1):
             member = normalize_member(raw)
             if not member or member["id"] in seen:
                 continue
@@ -136,7 +140,7 @@ class GraphClient:
             json_body=body,
         )
 
-    def _paged(self, url: str, params: dict[str, str] | None = None, limit_pages: int = 5) -> list[dict[str, Any]]:
+    def _paged(self, url: str, params: dict[str, str] | None = None, limit_pages: int = 1) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         next_url: str | None = url
         next_params = params
@@ -144,7 +148,7 @@ class GraphClient:
         while next_url and pages < limit_pages:
             payload = self._request("GET", next_url, params=next_params)
             items.extend(payload.get("value") or [])
-            next_url = payload.get("@odata.nextLink")
+            next_url = _graph_next_link(payload.get("@odata.nextLink"))
             next_params = None
             pages += 1
         return items
@@ -158,12 +162,12 @@ class GraphClient:
         json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         full = url if url.startswith("https://") else f"{self.base_url}/{url.lstrip('/')}"
-        refreshed = False
+        force_refresh = False
+        did_refresh = False
         network_tries = 0
         for attempt in range(self.max_attempts):
-            token = self.token_provider(force_refresh=False) if not refreshed else self.token_provider(force_refresh=True)
-            if refreshed:
-                refreshed = False
+            token = self.token_provider(force_refresh=force_refresh)
+            force_refresh = False
             headers = {
                 "Authorization": f"Bearer {token}",
                 "Accept": "application/json",
@@ -185,8 +189,9 @@ class GraphClient:
                 self.sleeper(min(2 ** network_tries, 60))
                 continue
 
-            if response.status_code == 401 and attempt == 0:
-                refreshed = True
+            if response.status_code == 401 and not did_refresh:
+                did_refresh = True
+                force_refresh = True
                 continue
             if response.status_code == 429:
                 wait = min(parse_retry_after(response.headers.get("Retry-After"), default=min(2 ** attempt, 60)), 900)
@@ -206,7 +211,7 @@ class GraphClient:
                 continue
             if response.status_code == 401:
                 code, message = _error_parts(response)
-                raise AuthError(401, code, message)
+                raise GraphAuthError(401, code, message)
             if response.status_code >= 400:
                 code, message = _error_parts(response)
                 raise ClientError(response.status_code, code, message)
@@ -220,6 +225,16 @@ class GraphClient:
                 return {"value": payload}
             return payload
         raise TransientError("Graph 请求在重试后仍失败")
+
+
+def _graph_next_link(url: object) -> str | None:
+    if not isinstance(url, str) or not url:
+        return None
+    host = (urlparse(url).hostname or "").lower()
+    if host != "graph.microsoft.com":
+        logger.warning("忽略非 Graph 主机的 nextLink：%s", host or url)
+        return None
+    return url
 
 
 def _error_parts(response: requests.Response) -> tuple[str, str]:

@@ -46,7 +46,7 @@ class FakeGraph:
         self.messages: list[dict[str, Any]] = []
         self.replies: dict[str, list[dict[str, Any]]] = {}
 
-    def list_members(self, team_id: str) -> list[dict[str, Any]]:
+    def list_members(self, team_id: str, channel_id: str | None = None) -> list[dict[str, Any]]:
         return list(self.members)
 
     def list_messages(self, team_id: str, channel_id: str, top: int = 50) -> list[dict[str, Any]]:

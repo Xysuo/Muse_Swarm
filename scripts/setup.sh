@@ -40,8 +40,9 @@ fi
 .venv/bin/python -m pip install -U pip
 .venv/bin/python -m pip install -e ".[dev]"
 
-install -d -m 700 var var/config var/data var/logs var/state
-chmod 700 var var/config var/data var/logs var/state
+install -d -m 700 var var/data var/logs var/state
+chmod 700 var var/data var/logs var/state
+rmdir var/config 2>/dev/null || true
 
 if [[ ! -f config.json ]]; then
   cp config.example.json config.json

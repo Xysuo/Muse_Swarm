@@ -7,9 +7,11 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from muse_swarm.guard import parse_dt
+from muse_swarm.logging_setup import get_logger
 from muse_swarm.secure import secure_write_text
 
 PROCESSED_CAP = 5000
+logger = get_logger()
 
 
 def _now() -> datetime:
@@ -25,18 +27,29 @@ class StateStore:
         self.reload()
 
     def reload(self) -> None:
+        loaded: dict[str, Any] = {}
         if self.path.is_file():
             try:
-                loaded = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                loaded = {}
-            self.data = loaded if isinstance(loaded, dict) else {}
-        else:
-            self.data = {}
+                raw = self.path.read_text(encoding="utf-8")
+            except OSError as exc:
+                logger.error("无法读取状态文件 %s：%s", self.path, exc)
+                raw = ""
+            if raw:
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    self._backup_corrupt(raw, exc)
+                    parsed = {}
+                if not isinstance(parsed, dict):
+                    self._backup_corrupt(raw, "状态文件不是 JSON 对象")
+                    parsed = {}
+                loaded = parsed
+        self.data = loaded
         self.data.setdefault("schema_version", 1)
         self.data.setdefault("processed", [])
         self.data.setdefault("channels", {})
         self.data.setdefault("threads", {})
+        self.data.setdefault("cursors", {})
         if not isinstance(self.data["processed"], list):
             self.data["processed"] = []
         self._processed = {
@@ -48,6 +61,14 @@ class StateStore:
             self.path,
             json.dumps(self.data, ensure_ascii=False, indent=2),
         )
+
+    def _backup_corrupt(self, raw: str, reason: object) -> None:
+        backup = self.path.with_name(self.path.name + ".bad")
+        logger.error("状态文件损坏，已备份到 %s：%s", backup, reason)
+        try:
+            secure_write_text(backup, raw)
+        except OSError as exc:
+            logger.error("无法备份损坏的状态文件：%s", exc)
 
     def ensure_ignore_before(self, now: datetime, skew_seconds: int) -> None:
         if not self.data.get("ignore_before"):
@@ -146,6 +167,26 @@ class StateStore:
         node = self.channel(team_id, channel_id)
         return {str(item.get("id")) for item in node["members"] if item.get("id")}
 
+    def member_status(self, team_id: str, channel_id: str, user_id: str) -> str | None:
+        node = self.channel(team_id, channel_id)
+        for member in node["members"]:
+            if str(member.get("id") or "") == user_id:
+                status = member.get("status")
+                return str(status) if status else None
+        return None
+
+    def reply_cursor(self, team_id: str, channel_id: str) -> datetime | None:
+        node = ((self.data.get("cursors") or {}).get(team_id) or {}).get(channel_id) or {}
+        return parse_dt(node.get("replies") if isinstance(node, dict) else None)
+
+    def set_reply_cursor(self, team_id: str, channel_id: str, when: datetime) -> None:
+        current = self.reply_cursor(team_id, channel_id)
+        if current is not None and when <= current:
+            return
+        team = self.data.setdefault("cursors", {}).setdefault(team_id, {})
+        node = team.setdefault(channel_id, {})
+        node["replies"] = when.isoformat()
+
     def thread(
         self,
         team_id: str,
@@ -181,14 +222,18 @@ class StateStore:
         channel_id: str,
         now: datetime,
         lookback_hours: int,
+        limit: int | None = None,
     ) -> list[str]:
         channel = (self.data["threads"].get(team_id) or {}).get(channel_id) or {}
         cutoff = now - timedelta(hours=lookback_hours)
-        found = []
+        found: list[tuple[datetime, str]] = []
         for root_id, thread in channel.items():
             if not isinstance(thread, dict):
                 continue
             last = parse_dt(thread.get("last_activity"))
             if last is not None and last >= cutoff:
-                found.append(root_id)
-        return found
+                found.append((last, root_id))
+        found.sort(key=lambda item: item[0], reverse=True)
+        if limit is not None:
+            found = found[: max(0, limit)]
+        return [root_id for _last, root_id in found]
