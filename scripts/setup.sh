@@ -54,3 +54,13 @@ chmod 755 scripts/setup.sh scripts/muse.sh
 
 echo "开始本地自检..."
 .venv/bin/python -m muse_swarm check
+
+echo
+echo "本地前置已完成。下一步请按 AGENTS.md（人类说明见 README.md）完成："
+echo "  1. 在 Entra 管理中心注册公共客户端应用，开启「允许公共客户端流」，"
+echo "     添加委托权限并请管理员同意（含 ChannelMember.Read.All）。"
+echo "  2. 把 client_id、tenant_id 写入 config.json；建议同时填写 owners（你的用户 id）。"
+echo "  3. 确认本 Muse 的 Microsoft 365 账号已加入目标团队。"
+echo "  4. 运行 bash scripts/muse.sh login，用本账号完成设备码登录。"
+echo "  5. 如还不知道团队/频道 ID，登录后运行 bash scripts/muse.sh teams，再写入 config.json。"
+echo "  6. 运行 bash scripts/muse.sh start，看到「已就绪，可以去 Teams 频道认领身份了」后再去频道 @ 认领。"

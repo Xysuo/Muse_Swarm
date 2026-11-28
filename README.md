@@ -4,6 +4,8 @@
 
 当前这一步只做身份认领和防刷屏。任务拆解、催办、执行和汇总交付留着接口，下一轮再接。
 
+给在本机上把 Muse 跑起来的 AI 助理，见仓库根目录 [AGENTS.md](AGENTS.md)。
+
 ## 现在能做什么
 
 1. `scripts/setup.sh` 在新 VM 上安装依赖、建好配置 / 数据 / 日志 / 状态目录，并做本地自检。
@@ -18,6 +20,7 @@
 ## 目录
 
 ```text
+AGENTS.md            给 AI 助理的安装、配置与对用户说明
 muse_swarm/          配置、登录、Graph、轮询、认领、状态、防循环
 scripts/setup.sh     安装依赖并自检
 scripts/muse.sh      login / teams / start / stop / status
