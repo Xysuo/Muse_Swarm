@@ -1,0 +1,43 @@
+from datetime import datetime, timezone
+
+from muse_swarm import state as state_module
+from muse_swarm.state import StateStore
+
+NOW = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+
+
+def test_thread_isolation_and_roundtrip(tmp_path):
+    path = tmp_path / "state" / "state.json"
+    store = StateStore(path, timeout_seconds=50)
+    team_a = store.thread("team-a", "channel-1", "root", NOW)
+    team_b = store.thread("team-a", "channel-2", "root", NOW)
+    other = store.thread("team-b", "channel-1", "root", NOW)
+    team_a["reply_count"] = 4
+    store.set_role("team-a", "channel-1", "leader", requester_id="human", requester_name="Alice", now=NOW)
+    store.upsert_member("team-a", "channel-1", "bob", "Bob", "invited")
+    store.mark_processed("m1", "2026-11-28T12:00:00Z")
+    store.save()
+
+    assert team_b["reply_count"] == 0
+    assert other["reply_count"] == 0
+    assert (path.stat().st_mode & 0o777) == 0o600
+    assert (path.parent.stat().st_mode & 0o777) == 0o700
+
+    reloaded = StateStore(path, timeout_seconds=50)
+    assert reloaded.thread("team-a", "channel-1", "root", NOW)["reply_count"] == 4
+    assert reloaded.thread("team-a", "channel-2", "root", NOW)["reply_count"] == 0
+    assert reloaded.role_of("team-a", "channel-1") == "leader"
+    assert reloaded.role_of("team-a", "channel-2") is None
+    assert reloaded.is_processed("m1") is True
+    assert reloaded.member_ids("team-a", "channel-1") == {"bob"}
+    assert reloaded.thread("team-a", "channel-1", "root", NOW)["timeout_seconds"] == 50
+
+
+def test_processed_ids_are_capped(tmp_path, monkeypatch):
+    monkeypatch.setattr(state_module, "PROCESSED_CAP", 3)
+    store = StateStore(tmp_path / "state.json")
+    for number in range(5):
+        store.mark_processed(f"id-{number}")
+    assert store.is_processed("id-0") is False
+    assert store.is_processed("id-4") is True
+    assert len(store.data["processed"]) == 3

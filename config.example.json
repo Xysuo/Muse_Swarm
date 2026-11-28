@@ -1,0 +1,15 @@
+{
+  "client_id": "",
+  "tenant_id": "",
+  "team_id": "",
+  "channel_id": "",
+  "poll_interval_seconds": 15,
+  "message_page_size": 50,
+  "reply_scan_limit": 15,
+  "reply_lookback_hours": 24,
+  "guard": {
+    "max_replies_per_thread": 12,
+    "max_pingpong": 4,
+    "thread_timeout_seconds": 7200
+  }
+}
