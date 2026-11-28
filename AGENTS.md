@@ -10,27 +10,27 @@ Muse Swarm 让一台自带云端 Linux VM 的 Muse，用自己的 Microsoft 365 
 
 ## 自动化流程
 
-先把能自动做的做完，再向人类要凭据或配置。
+先把能自动做的做完，再向人类索取配置编号。人类只做 VM 之外的 Entra / 团队准备工作，不必登录这台机器改文件；拿到编号后由 Muse 写入 `config.json`（或使用环境变量）。
 
 1. 在仓库根目录运行 `bash scripts/setup.sh`。它会创建 `.venv`、安装依赖（含测试依赖）、建好权限为 `700` 的 `var/data`、`var/logs`、`var/state`，若还没有 `config.json` 就从 `config.example.json` 复制一份（权限 `600`），然后跑本地自检。
 2. 自检检查 Python 3.9+、`msal` / `requests` / 本包能否导入、运行目录是否可写且为 `700`、能否访问 `login.microsoftonline.com` 和 `graph.microsoft.com`。配置没填完只会给出提示，不会让自检失败。
-3. 自检通过后，把下面「需要人类做的事」原样转告用户，等他们完成后再继续。不要跳过，也不要编造脚本里不存在的命令或配置项。
-4. 配置里至少有 `client_id` 和 `tenant_id` 之后，运行 `bash scripts/muse.sh login`，把终端里的验证码和链接转给用户。
-5. 还不知道 `team_id` / `channel_id` 时，登录成功后运行 `bash scripts/muse.sh teams`，把打印出的编号请用户确认后写入 `config.json`（也可用环境变量 `MUSE_TEAM_ID`、`MUSE_CHANNEL_ID`）。
-6. 频道写好后运行 `bash scripts/muse.sh start`。只有看到「已就绪，可以去 Teams 频道认领身份了」才代表轮询已起来，并且每个配置频道都真正读到了消息。然后再告诉用户如何在频道里 `@` 认领。
+3. 自检通过后，把下面「需要人类做的事」原样转告用户，等他们在 Entra 里完成注册、授权，并把本 Muse 账号加入团队。不要跳过，也不要编造脚本里不存在的命令或配置项，更不要让用户登录 VM 去编辑 `config.json`。
+4. 人类做完 Entra 设置后，按「向人类索取编号并写入」逐项收取 `client_id`、`tenant_id`（优先用平台安全输入，环境变量名见下文）。写入 `config.json` 后运行 `bash scripts/muse.sh check` 核对，再运行 `bash scripts/muse.sh login`，把终端里的验证码和链接转给用户。
+5. `team_id` / `channel_id` 不要让人类去翻编号。登录成功后运行 `bash scripts/muse.sh teams`，把团队和频道的**名称**列给用户选；用户只需说出选哪一个，由 Muse 把对应编号写入 `config.json`。若用户已经主动提供了编号，也可以直接写入。
+6. `owners` 按下文说明向人类索取并写入。频道写好后运行 `bash scripts/muse.sh start`。只有看到「已就绪，可以去 Teams 频道认领身份了」才代表轮询已起来，并且每个配置频道都真正读到了消息。然后再告诉用户如何在频道里 `@` 认领。
 
 其他已有命令：`bash scripts/muse.sh status`、`stop`、`foreground`（前台跑，日志打在终端）、`check`（再跑一遍自检）。登录、列团队、跑守护进程也可以用 `.venv/bin/python -m muse_swarm login|teams|run`，不要发明别的子命令。
 
 ## 需要人类做的事
 
-`setup.sh` 不会代为注册 Entra 应用，也不会替用户填密钥。请把下面这段直接转述给用户（可按对方已完成的步骤删减）：
+`setup.sh` 不会代为注册 Entra 应用。人类只做 VM 之外的事：在 Entra 注册应用、开启公共客户端流、添加委托权限并完成管理员同意、把 Muse 账号加入团队，然后把编号交给 Muse。请把下面这段直接转述给用户（可按对方已完成的步骤删减）：
 
 ---
 
-本地环境已经准备好了。接下来需要你在 Microsoft Entra 里完成应用注册，并把编号填进这台 VM 的 `config.json`：
+本地环境已经准备好了。接下来请你在这台机器之外完成 Microsoft Entra 设置；完成 Entra 设置后，我会用安全输入框向你要这几个编号，你不用登录这台机器改文件。
 
 1. 打开 [Entra 管理中心](https://entra.microsoft.com/) → 应用注册 → 新注册。名称随意；账户类型建议选「仅此组织目录中的帐户」。重定向 URI 可以先空着。
-2. 记下「应用程序(客户端) ID」和「目录(租户) ID」。
+2. 记下「应用程序(客户端) ID」和「目录(租户) ID」。稍后我会向你索取这两项。
 3. 身份验证 → 添加平台 →「移动和桌面应用程序」，勾选 `https://login.microsoftonline.com/common/oauth2/nativeclient`。同一页高级设置里，把「允许公共客户端流」设为「是」。必须是公共客户端，不要创建客户端密码。
 4. API 权限 → 添加权限 → Microsoft Graph → **委托的权限**，勾选：
    - `User.Read`
@@ -41,15 +41,66 @@ Muse Swarm 让一台自带云端 Linux VM 的 Muse，用自己的 Microsoft 365 
    - `TeamMember.Read.All`
    - `ChannelMember.Read.All`
 5. 点击「代表租户授予管理员同意」。`ChannelMessage.Read.All` 和 `ChannelMember.Read.All` 都需要管理员同意，普通用户点同意不够。如果这是已经授过权的应用，补上 `ChannelMember.Read.All` 后要再点一次管理员同意。
-6. 把 `client_id`、`tenant_id` 填进仓库根目录的 `config.json`。`team_id` 和 `channel_id`（形如 `19:...@thread.tacv2`）如果已经知道也可以一起填；不知道的话，等这台 Muse 登录后再运行 `bash scripts/muse.sh teams` 查询。
-7. 建议在 `owners` 里填上你自己的 Microsoft 365 用户 id（Azure AD 对象 id，JSON 数组）。填了之后，只有名单里的人能在频道里指派组长；留空则任何人类都可以指派。
-8. 把这台 Muse 自己的 Microsoft 365 账号加入目标团队，否则读不到频道消息。
+6. 把这台 Muse 自己的 Microsoft 365 账号加入目标团队，否则读不到频道消息。
+7. 建议稍后提供你自己的 Azure AD 对象 ID，用来限制谁能在频道里指派组长。对象 ID 在 [Entra 管理中心](https://entra.microsoft.com/) → 用户 → 打开你的账户 → 复制「对象 ID」。也可以先告诉我你的邮箱或显示名，方便核对；写入配置的必须是对象 ID。
 
-填好后告诉我，我再发起登录。
+完成上述步骤后告诉我，我会用安全输入向你要编号。
 
 ---
 
-`client_id`、`tenant_id`、`team_id`、`channel_id`、`owners` 也可分别用环境变量 `MUSE_CLIENT_ID`、`MUSE_TENANT_ID`、`MUSE_TEAM_ID`、`MUSE_CHANNEL_ID`、`MUSE_OWNERS`（逗号分隔）覆盖。单租户不要把 `tenant_id` 填成 `common`。`offline_access` 不用写进配置，MSAL 会自己加上。
+本项目是 public client + 设备码登录，**永远不要向人类索取密码、client secret 或 token**。登录只通过设备码。`offline_access` 不用写进配置，MSAL 会自己加上。单租户不要把 `tenant_id` 填成 `common`。
+
+## 向人类索取编号并写入
+
+配置字段与环境变量对应关系（与 `muse_swarm/config.py` 一致；环境变量会覆盖文件里的同名值）：
+
+| 配置字段 | 环境变量 | 向人类说明到哪里找 |
+| --- | --- | --- |
+| `client_id` | `MUSE_CLIENT_ID` | Entra 管理中心 → 应用注册 → 打开刚注册的应用 →「应用程序(客户端) ID」 |
+| `tenant_id` | `MUSE_TENANT_ID` | 同一页的「目录(租户) ID」。单租户不要填 `common` |
+| `team_id` | `MUSE_TEAM_ID` | 不要让人类去后台翻。登录后由 Muse 运行 `bash scripts/muse.sh teams`，把团队名称列出来请人类选 |
+| `channel_id` | `MUSE_CHANNEL_ID` | 同上，在所选团队下列出频道名称请人类选。频道 ID 形如 `19:...@thread.tacv2` |
+| `owners` | `MUSE_OWNERS` | 允许指派组长的人的 Azure AD 对象 ID，多个用逗号分隔。寻找方式见下文「owners 怎么写」 |
+
+优先使用 Muse 所在平台提供的安全 / 掩码输入（例如平台的 secret 请求卡片，提交后以环境变量提供给 Muse）。一次只索取一项，并说明这一项在 Entra 或 Teams 里哪里找。没有安全输入时，才在聊天里要，并说明：**这些编号本身不是密码**，但也不要发到公开场合。
+
+拿到后由 Muse 自己写入仓库根目录的 `config.json`（保持权限 `600`），或在当前会话直接使用上述环境变量。写入时用 Python 读取环境变量并合并进 JSON，不要 `echo` 具体值，也不要把编号打进日志或聊天回显。写完运行 `bash scripts/muse.sh check` 核对，再进入 `login`。可直接使用：
+
+```bash
+# 在仓库根目录执行。只合并当前已设置的环境变量，不打印具体值，写完保持权限 600。
+python3 - <<'PY'
+import json, os
+from pathlib import Path
+
+path = Path("config.json")
+data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+for key, env in (
+    ("client_id", "MUSE_CLIENT_ID"),
+    ("tenant_id", "MUSE_TENANT_ID"),
+    ("team_id", "MUSE_TEAM_ID"),
+    ("channel_id", "MUSE_CHANNEL_ID"),
+):
+    value = os.environ.get(env, "").strip()
+    if value:
+        data[key] = value
+owners = os.environ.get("MUSE_OWNERS", "").strip()
+if owners:
+    data["owners"] = [part.strip() for part in owners.split(",") if part.strip()]
+path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+os.chmod(path, 0o600)
+print("已写入 config.json（不打印具体值）")
+PY
+chmod 600 config.json
+bash scripts/muse.sh check
+```
+
+平台若已把变量注入当前会话，`load_settings()` 会直接读取它们，不必先写入文件也能 `login` / `start`。为避免后续命令或重启后丢失，仍建议按上面的方式写入 `config.json`。
+
+### owners 怎么写
+
+代码把 `owners` 与发帖人的 Azure AD 用户对象 ID（`sender["id"]`）做**精确字符串匹配**，见 `Handler._leader_allowed`。没有把邮箱、UPN 或显示名解析成用户 id 的命令或功能。`bash scripts/muse.sh teams` 只列出已加入的团队和频道名称与编号，**不会列出成员**。
+
+因此：人类可以先告诉你邮箱 / UPN 或显示名，方便口头核对；但写入 `owners` 的必须是对象 ID。请让人类在 [Entra 管理中心](https://entra.microsoft.com/) → 用户 → 打开自己的账户，复制「对象 ID」交给你。留空则任何人类都可以指派组长；建议写入下单人的对象 ID。
 
 ## 登录时对用户说什么
 
@@ -60,9 +111,9 @@ Muse Swarm 让一台自带云端 Linux VM 的 Muse，用自己的 Microsoft 365 
 链接: <verification_uri>
 ```
 
-请把**验证码和链接原样**转给用户，并说明：用**这台 Muse 自己的** Microsoft 365 账号打开该链接、输入验证码完成登录。不要改写、缩短或「总结」验证码。登录成功后会打印「验活成功」以及 `/me` 的显示名、UPN 和用户 id，可以把显示名和 id 告诉用户，方便他们填写 `owners` 或核对账号。
+请把**验证码和链接原样**转给用户，并说明：用**这台 Muse 自己的** Microsoft 365 账号打开该链接、输入验证码完成登录。不要改写、缩短或「总结」验证码。登录成功后会打印「验活成功」以及 `/me` 的显示名、UPN 和用户 id，可以把显示名和 id 告诉用户，方便核对这是哪一台 Muse。注意这是 Muse 自己的 id，不是 `owners` 里要写的人类对象 ID。
 
-**不要**向用户转述或打印 `access_token`、`refresh_token`、`id_token`、`device_code`（设备码流程里的秘密字段，不是给人类看的验证码）、`client_secret`、Bearer 头，或 `var/data/token_cache.json` 的内容。这些也不要写进聊天、日志或提交。
+**不要**向用户转述或打印 `access_token`、`refresh_token`、`id_token`、`device_code`（设备码流程里的秘密字段，不是给人类看的验证码）、`client_secret`、Bearer 头，或 `var/data/token_cache.json` 的内容。这些也不要写进聊天、日志或提交。也不要向人类索取密码、client secret 或任何 token。
 
 ## 查团队和频道 ID
 
@@ -70,7 +121,7 @@ Muse Swarm 让一台自带云端 Linux VM 的 Muse，用自己的 Microsoft 365 
 bash scripts/muse.sh teams
 ```
 
-输出形如「团队: 名称  team_id=…」和「频道: 名称  channel_id=…」。把编号请用户确认后写入 `config.json`。若提示尚未登录，先跑 `login`。若读取失败，告知用户检查是否已管理员同意 `Team.ReadBasic.All` 与 `Channel.ReadBasic.All`，以及该账号是否已加入团队。打印「当前账号没有加入任何团队。」时，请用户先把这个账号加进目标团队。
+输出形如「团队: 名称  team_id=…」和「频道: 名称  channel_id=…」。把**名称**列给用户选择，用户只需说选哪个，由 Muse 把对应的 `team_id` / `channel_id` 写入 `config.json`（或设置 `MUSE_TEAM_ID`、`MUSE_CHANNEL_ID`）。不要把完整编号清单默认贴到聊天里让用户自己改文件。若提示尚未登录，先跑 `login`。若读取失败，告知用户检查是否已管理员同意 `Team.ReadBasic.All` 与 `Channel.ReadBasic.All`，以及该账号是否已加入团队。打印「当前账号没有加入任何团队。」时，请用户先把这个账号加进目标团队。
 
 ## 启动后如何认领
 
@@ -96,19 +147,20 @@ bash scripts/muse.sh teams
 
 ## 常见错误：要告诉用户什么
 
-- **启动或运行中出现 403/404，或「无法读取频道消息」**：请用户检查管理员是否已同意 `ChannelMessage.Read.All`（拉成员失败时还有 `ChannelMember.Read.All`），以及本 Muse 账号是否已是该团队成员、`team_id` / `channel_id` 是否填对。`scripts/muse.sh start` 遇到读频道失败会直接退出，不会打印就绪。
+- **启动或运行中出现 403/404，或「无法读取频道消息」**：请用户检查管理员是否已同意 `ChannelMessage.Read.All`（拉成员失败时还有 `ChannelMember.Read.All`），以及本 Muse 账号是否已是该团队成员、`team_id` / `channel_id` 是否写对。`scripts/muse.sh start` 遇到读频道失败会直接退出，不会打印就绪。
 - **发送消息被拒绝**：角色可能已经记下。请用户检查管理员是否已同意 `ChannelMessage.Send`。
 - **NeedsLogin /「尚未登录或登录已失效」/「请重新运行 scripts/muse.sh login」**：告诉用户登录已失效，然后重新跑 `bash scripts/muse.sh login`，再次把验证码和链接转给用户。守护进程遇到这种情况会退出，不会自己弹出设备码。
 - **429**：程序会按响应头 `Retry-After` 等待（最长按 15 分钟计）后重试。先观察，不必让用户立刻改配置；若反复被限流，再建议减少同时盯同一频道的 Muse 数量，或适当增大 `poll_interval_seconds`（最小 5）/ `min_request_interval_seconds`。
 - **5xx 或短暂网络错误**：守护进程会指数退避后重试。`/me` 在启动时最多试几次，仍失败会退出并打印「无法连接 Graph」。
-- **缺少 `client_id` / `tenant_id`**：提示用户编辑 `config.json`，并指向 README 里的 Entra 应用注册说明。
-- **缺少 `team_id` / `channel_id`**：提示登录后运行 `bash scripts/muse.sh teams`，再写入 `config.json`。
+- **缺少 `client_id` / `tenant_id`**：向用户重新索取对应编号（优先用平台安全输入，变量名为 `MUSE_CLIENT_ID`、`MUSE_TENANT_ID`），由 Muse 写入后再继续。不要让用户登录 VM 编辑 `config.json`。
+- **缺少 `team_id` / `channel_id`**：提示登录后运行 `bash scripts/muse.sh teams`，把名称列给用户选，由 Muse 写入对应编号。
 
 ## 安全规则
 
 - 令牌只允许落在 `var/data/token_cache.json`（文件权限 `600`，目录 `700`）。`config.json` 和整个 `var/` 已在 `.gitignore` 中，不要把它们提交进仓库。
 - 日志过滤器会抹掉 `access_token`、`refresh_token`、`id_token`、`device_code`、`client_secret`、Bearer 和 JWT 样子的字符串。不要绕过它，也不要在排障时把原始令牌贴出来。
 - 不要在聊天、截图说明或提交信息里粘贴秘密。给用户看的只有设备码登录的验证码、链接，以及验活后的显示名和用户 id。
+- 本项目是 public client + 设备码流，**永远不要向人类索取密码、client secret 或 token**。
 
 ## 开发规范
 

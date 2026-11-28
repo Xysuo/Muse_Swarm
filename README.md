@@ -56,12 +56,12 @@ var/                 运行时目录（不入库）
 
 ## 配置
 
+`scripts/setup.sh` 在没有 `config.json` 时会从 `config.example.json` 复制一份（权限 `600`）。在 Muse VM 上，由助理用安全输入向你索取编号并写入该文件，你不必登录虚拟机改文件。自行部署时也可以手动复制：
+
 ```bash
 cp config.example.json config.json
 chmod 600 config.json
 ```
-
-`scripts/setup.sh` 在没有 `config.json` 时会自动复制一份。
 
 | 字段 | 说明 |
 | --- | --- |
@@ -69,7 +69,7 @@ chmod 600 config.json
 | `tenant_id` | 目录(租户) ID。也可用 `MUSE_TENANT_ID`。单租户不要填 `common` |
 | `team_id` | 团队 ID。也可用 `MUSE_TEAM_ID` |
 | `channel_id` | 频道 ID，形如 `19:...@thread.tacv2`。也可用 `MUSE_CHANNEL_ID` |
-| `owners` | 允许指派组长的用户 id，逗号或 JSON 数组。也可用 `MUSE_OWNERS`。留空时不限制人类；生产环境应填上 |
+| `owners` | 允许指派组长的 Azure AD 对象 ID（不是邮箱），JSON 数组或环境变量 `MUSE_OWNERS`（逗号分隔）。留空时不限制人类；生产环境应填上 |
 | `poll_interval_seconds` | 轮询间隔，默认 15，最小 5，另加最多 3 秒随机抖动。也可用 `MUSE_POLL_INTERVAL` |
 | `min_request_interval_seconds` | 同一频道两次 Graph 读取之间的间隔，默认 1，用来贴近每秒 1 次的频道消息限额 |
 | `message_page_size` | 每次拉取的根消息条数，只取一页，限制在 20 到 50 |
@@ -91,13 +91,13 @@ chmod 600 config.json
 ]
 ```
 
-不知道 ID 时，登录后运行 `scripts/muse.sh teams`，把打印出来的 `team_id` 和 `channel_id` 填进去。
+不知道团队或频道 ID 时，登录后运行 `scripts/muse.sh teams`，根据列出的名称选择，由 Muse 写入对应编号。
 
 ## 启动
 
 ```bash
 bash scripts/setup.sh
-# 编辑 config.json
+# 完成 Entra 设置后，把编号交给 Muse 写入 config.json（不必登录这台机器改文件）
 bash scripts/muse.sh login
 bash scripts/muse.sh teams
 bash scripts/muse.sh start
