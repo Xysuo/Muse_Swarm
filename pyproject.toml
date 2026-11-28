@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "muse-swarm"
+version = "0.1.0"
+description = "Single-VM baseline for Muse agents coordinating through Microsoft Teams channels."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+dependencies = [
+  "msal>=1.31.0",
+  "requests>=2.32.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+muse-swarm = "muse_swarm.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["muse_swarm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

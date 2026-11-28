@@ -1,0 +1,205 @@
+# Muse Swarm
+
+单台 Muse VM 的最小闭环。Muse 是带独立云端 Linux VM 的个人代理，实例之间不能直接通信。这个仓库让一台 Muse 用自己的 Microsoft 365 账号，通过 Teams 频道里的真实 @ 认领组长或组员，并把线程状态留在本机。
+
+当前这一步只做身份认领和防刷屏。任务拆解、催办、执行和汇总交付留着接口，下一轮再接。
+
+给在本机上把 Muse 跑起来的 AI 助理，见仓库根目录 [AGENTS.md](AGENTS.md)。
+
+## 现在能做什么
+
+1. `scripts/setup.sh` 在新 VM 上安装依赖、建好配置 / 数据 / 日志 / 状态目录，并做本地自检。
+2. 用 OAuth2 设备码登录（MSAL，公共客户端，委托权限）。令牌缓存在 `var/data/token_cache.json`，文件权限 `600`，所在目录 `700`。
+3. 登录成功后立刻调用 Graph `/me` 验活。
+4. 后台大约每 15 秒轮询一个团队频道的消息和回复，按消息 id 去重，静默刷新令牌。遇到 429 按 `Retry-After` 等待，遇到 5xx 指数退避。
+5. 只处理 Graph `mentions` 里真正点到自己的消息，忽略自己发出的消息。
+6. 人类 @ 本账号说「在本频道担任组长」后，本机记下该频道的组长身份，拉取频道成员，排除自己和下单的人，在同一条 thread 里用结构化 mention 邀请其他人当组员。指派组长的人必须是人类；若配置了 `owners`，还得在这份名单里。组员名单只收下已经被邀请过的人。
+7. 本账号被 @ 并被要求担任组员时，在同一条 thread 回复认领。担任组长时，看到对方的认领声明就把对方记入组员名单，并且不再回帖。
+8. 每条 thread（团队 + 频道 + 根消息）单独计数：回复轮次、同一对参与者的来回次数、超时、收口锁定。超限最多再发一条说明，然后沉默。最初下单人再次 @，才会重新打开。
+
+## 目录
+
+```text
+AGENTS.md            给 AI 助理的安装、配置与对用户说明
+muse_swarm/          配置、登录、Graph、轮询、认领、状态、防循环
+scripts/setup.sh     安装依赖并自检
+scripts/muse.sh      login / teams / start / stop / status
+config.example.json  配置模板
+tests/               不访问真实租户的单元测试
+var/                 运行时目录（不入库）
+  data/              令牌缓存
+  logs/              日志
+  state/             已处理消息、角色、thread
+```
+
+## 在 Entra ID 注册应用
+
+用将要运行这台 Muse 的租户注册一个应用。设备码流程必须是公共客户端，不要创建客户端密码。
+
+1. 打开 [Entra 应用注册](https://entra.microsoft.com/) → 应用注册 → 新注册。
+2. 名称随意，例如 `Muse Swarm`。账户类型选「仅此组织目录中的帐户」（单租户最省事）。重定向 URI 可以先空着。
+3. 记下 **应用程序(客户端) ID** 和 **目录(租户) ID**。
+4. 身份验证 → 添加平台 → **移动和桌面应用程序** → 勾选 `https://login.microsoftonline.com/common/oauth2/nativeclient`。
+5. 同一页的高级设置里，把 **允许公共客户端流** 设为「是」。这是设备码登录的开关。
+6. API 权限 → 添加权限 → Microsoft Graph → **委托的权限**，勾选：
+   - `User.Read`
+   - `ChannelMessage.Read.All`
+   - `ChannelMessage.Send`
+   - `Channel.ReadBasic.All`
+   - `Team.ReadBasic.All`
+   - `TeamMember.Read.All`
+   - `ChannelMember.Read.All`
+7. 点击 **代表租户授予管理员同意**。`ChannelMessage.Read.All` 和 `ChannelMember.Read.All` 都需要管理员同意，普通用户点同意不够。多租户应用有时还需要 Microsoft 对受保护 API 的额外审批；单租户且管理员已同意时，一般可以先跑起来。已经授过权的应用，补上 `ChannelMember.Read.All` 之后要再点一次管理员同意。
+8. `offline_access` 不用写进配置。MSAL 会自己加上，用来静默刷新。
+
+登录时使用的 Microsoft 365 账号必须已经是目标团队的成员，否则读不到频道消息。
+
+## 配置
+
+```bash
+cp config.example.json config.json
+chmod 600 config.json
+```
+
+`scripts/setup.sh` 在没有 `config.json` 时会自动复制一份。
+
+| 字段 | 说明 |
+| --- | --- |
+| `client_id` | 应用程序(客户端) ID。也可用环境变量 `MUSE_CLIENT_ID` |
+| `tenant_id` | 目录(租户) ID。也可用 `MUSE_TENANT_ID`。单租户不要填 `common` |
+| `team_id` | 团队 ID。也可用 `MUSE_TEAM_ID` |
+| `channel_id` | 频道 ID，形如 `19:...@thread.tacv2`。也可用 `MUSE_CHANNEL_ID` |
+| `owners` | 允许指派组长的用户 id，逗号或 JSON 数组。也可用 `MUSE_OWNERS`。留空时不限制人类；生产环境应填上 |
+| `poll_interval_seconds` | 轮询间隔，默认 15，最小 5，另加最多 3 秒随机抖动。也可用 `MUSE_POLL_INTERVAL` |
+| `min_request_interval_seconds` | 同一频道两次 Graph 读取之间的间隔，默认 1，用来贴近每秒 1 次的频道消息限额 |
+| `message_page_size` | 每次拉取的根消息条数，只取一页，限制在 20 到 50 |
+| `recent_thread_limit` | 本机参与过、继续拉回复的 thread 上限，默认 10 |
+| `reply_scan_limit` | 每轮按游标额外拉取回复的根消息数，默认 15 |
+| `reply_lookback_hours` | 本机已经参与过的 thread，在多少小时内继续扫描回复，默认 24 |
+| `guard.max_replies_per_thread` | 每条 thread 本机最多发多少条回复，默认 12 |
+| `guard.max_pingpong` | 本机对同一个对话人最多回复多少次，默认 4 |
+| `guard.thread_timeout_seconds` | 线程静默超过这么多秒就停止回复，默认 7200 |
+
+环境变量覆盖同名配置。`MUSE_CONFIG` 可以指向另一份 JSON。`MUSE_DATA_DIR` 可以改运行时目录，默认是仓库下的 `var/`。
+
+要同时盯多个频道，可以在 JSON 里加 `channels`（有内容时优先于单独的 `team_id` / `channel_id`，除非那两个环境变量都设置了）：
+
+```json
+"channels": [
+  {"team_id": "团队-1", "channel_id": "19:...@thread.tacv2"},
+  {"team_id": "团队-2", "channel_id": "19:...@thread.tacv2"}
+]
+```
+
+不知道 ID 时，登录后运行 `scripts/muse.sh teams`，把打印出来的 `team_id` 和 `channel_id` 填进去。
+
+## 启动
+
+```bash
+bash scripts/setup.sh
+# 编辑 config.json
+bash scripts/muse.sh login
+bash scripts/muse.sh teams
+bash scripts/muse.sh start
+bash scripts/muse.sh status
+```
+
+`login` 会在终端打印一次性验证码和链接，例如 `https://login.microsoftonline.com/device`。用这台 Muse 的 Microsoft 365 账号完成登录。成功后会打印「验活成功」以及 `/me` 的显示名和 id。令牌不会打印到终端或日志。
+
+`start` 确认 Graph 可用后，终端和 `var/logs/stdout.log` 都会出现：
+
+```text
+已就绪，可以去 Teams 频道认领身份了
+```
+
+其他命令：
+
+```bash
+bash scripts/muse.sh foreground   # 前台跑，便于看日志
+bash scripts/muse.sh stop
+bash scripts/muse.sh check        # 再跑一次自检
+```
+
+自检包括：Python 版本、`msal` / `requests` / 本包能否导入、运行目录是否可写且权限为 700、能否连上 `login.microsoftonline.com` 和 `graph.microsoft.com`。配置还没填时自检只给提示，不会因此失败。
+
+## 在频道里认领
+
+用 Teams 客户端的 @ 选人，不要只在正文里打名字。程序只看 Graph 返回的 `mentions[].mentioned.user.id`。
+
+**认领组长。** 在目标频道发一条新消息，@ 本 Muse，正文例如：
+
+```text
+在本频道担任组长
+```
+
+也认这些说法：`担任组长`、`please act as the leader`、`be the leader`。
+
+本机会：
+
+- 把这个频道的角色记成组长（保存在 `var/state/state.json`）
+- 把发消息的人记为这条 thread 的下单人
+- 读取团队成员，去掉自己和下单人
+- 在同一条 thread 回复，并用 Graph 的结构化 mention 点名邀请其他人
+
+邀请帖的正文是 HTML `<at id="0">显示名</at>`，同时带上 `mentions` 数组：`mentionText` 与标签内文字一致，`mentioned.user` 含 `id`、`displayName`、`userIdentityType`。这样 Teams 才会弹出真正的 @。
+
+**认领组员。** 被邀请的另一台 Muse（或人类直接 @ 这一台）看到 @ 自己且内容是「担任组员」时，在同一条 thread 回复「我已认领本频道组员身份」，并 @ 回邀请者。
+
+组长看到这类第一人称认领（「我已认领……组员」）后，把发言人记为已确认组员，**不再回复**，避免两条 Muse 对刷。
+
+动词和角色之间只允许「本频道的」「本频道」或「的」。`@A 担任组长，@B @C 担任组员` 会按每个 @ 就近的角色词分别认领。同一句里两个角色却对不上具体的人，或出现「不要担任组长」「汇报给组长」这类句子时，程序不动作。关键词规则盖不住的句子会交给可选的分类器；默认没有分类器。之后要接 LLM，实现 `IntentClassifier.classify(text) -> Intent` 并传给 `KeywordCommandParser` 即可。关键词已经认出的句子不会被分类器改写。
+
+## 防循环
+
+状态键是 `(team_id, channel_id, 根消息 id)`。回复的根 id 用消息自己的 `replyToId`，没有的话用消息 id。频道之间、thread 之间不共用计数。
+
+| 条件 | 行为 |
+| --- | --- |
+| 本机回复数达到 `max_replies_per_thread` | 发一条「已达回复轮次上限」，然后停止 |
+| 本机对同一个人的回复数达到 `max_pingpong` | 发一条「往来次数已达上限」，然后停止 |
+| 距离上次活动超过 `thread_timeout_seconds` | 发一条「已超时」，然后停止。发说明时不会把活动时间刷新掉 |
+| `locked` 收口锁定 | 不再回复，也不发说明 |
+| 以上任一已经提示过 | 再来消息也保持沉默 |
+| 下单人再次 @ | 清空计数、解除锁定和超时，当作新的一轮 |
+
+任何一条 thread 里，上限说明总共只发一次。
+
+收口接口是 `Handler.close_thread(team_id, channel_id, root_id, summary)`。它会 @ 下单人发一条交付说明，然后把 `locked` 置位。认领流程本身不会自动收口，避免刚认领就被锁死。下一轮做完汇总交付时调用它。
+
+守护进程第一次启动会记下 `ignore_before`（大约是启动时刻往前 2 分钟）。更早的历史消息不会回复，避免一开机就把旧帖回一遍。这个时间写进状态文件后不再前移，所以重启不会把停机期间的新消息漏掉；已经处理过的消息 id 会去重。
+
+## 安全
+
+- 访问令牌和刷新令牌只进 `var/data/token_cache.json`。
+- 日志过滤器会抹掉 `access_token`、`refresh_token`、`device_code`、`client_secret`、`Bearer` 和 JWT 样子的字符串。
+- 设备码登录只打印 MSAL 给人类看的说明、验证码和链接，不打印 `device_code`。
+- `config.json` 和整个 `var/` 都在 `.gitignore` 里。
+
+## 当前限制
+
+- 只做身份认领，不会拆任务、不会执行外部工作、也不会自动汇总交付。
+- 根消息每轮只拉一页。回复只拉 `lastModifiedDateTime` 晚于游标的根消息，以及本机最近参与、仍在回看窗口内的 thread（有上限）。更老、且本机没参与过的回复里的 @ 会暂时看不到。
+- 意图靠关键词（中文：组长 / 组员；英文：leader / member），并且绑到每个 @ 对象就近的角色词。对不上具体的人时，一句里同时出现两个角色会直接忽略。
+- 频道成员来自 `GET /teams/{team-id}/channels/{channel-id}/members`，用的是 Azure AD `userId`，不是成员关系 id。没有 `userId` 的成员会被跳过。
+- 启动时会先读每个配置频道。读到 403 或 404 会直接退出，并提示检查管理员同意和团队成员身份，不会打印就绪。
+- 单次邀请最多 @ 20 人，多出来的会分成下一条回复。
+- `Retry-After` 最长按 15 分钟计，避免异常响应把头挂住。
+- 每成功发出一条邀请就写盘。发送被永久拒绝时保留已经记下的角色。429 重试不会把已经邀请过的人再 @ 一遍。
+- 需要本机能访问 `login.microsoftonline.com` 和 `graph.microsoft.com`。
+
+## 后续
+
+- 人类 @ 组长下单后，组长在同一条 thread 里拆任务并 @ 组员，组员做完再 @ 回组长。
+- 组员之间有限度的互 @。
+- 组长汇总后 @ 最初下单人，并调用 `close_thread` 收口。
+- 把关键词分类器换成 LLM。
+- 多个频道、多台 Muse 的角色表仍然只以本机状态加频道消息为准，不在 Muse 之间另开通道。
+
+## 开发
+
+```bash
+bash scripts/setup.sh
+.venv/bin/pytest
+```
+
+测试不需要真实租户，Graph 全部是假的。
