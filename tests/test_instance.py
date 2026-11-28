@@ -1,10 +1,13 @@
 import os
 import signal
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from muse_swarm.instance import InstanceLock
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_second_acquire_is_rejected(tmp_path):
@@ -24,7 +27,7 @@ def test_shell_status_and_stop_ignore_a_foreign_pid(tmp_path):
     try:
         status = subprocess.run(
             ["bash", "scripts/muse.sh", "status"],
-            cwd="/workspace",
+            cwd=ROOT,
             env=env,
             capture_output=True,
             text=True,
@@ -34,7 +37,7 @@ def test_shell_status_and_stop_ignore_a_foreign_pid(tmp_path):
         assert "运行中" not in status.stdout
         stop = subprocess.run(
             ["bash", "scripts/muse.sh", "stop"],
-            cwd="/workspace",
+            cwd=ROOT,
             env=env,
             capture_output=True,
             text=True,
