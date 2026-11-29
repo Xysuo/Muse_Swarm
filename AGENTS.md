@@ -4,7 +4,7 @@
 
 ## 项目是什么
 
-Muse Swarm 让一台自带云端 Linux VM 的 Muse，用自己的 Microsoft 365 账号接入 Teams。当前这一步只做单台最小闭环：自动前置自检、设备码登录与 `/me` 验活、后台轮询、在频道里用真正的 `@` 认领组长或组员、按 thread 隔离并设轮次上限。任务拆解、催办、汇总交付还没做，不要假装已经实现。
+Muse Swarm 让一台自带云端 Linux VM 的 Muse，用自己的 Microsoft 365 账号接入 Teams。守护进程负责登录、轮询、认领校验、inbox 和按 role 派发；拆任务、回报和交付的正文由这台 Muse 自己写。
 
 实例之间不能直接通信，协作只走 Teams 频道消息。
 
@@ -17,7 +17,7 @@ Muse Swarm 让一台自带云端 Linux VM 的 Muse，用自己的 Microsoft 365 
 3. 自检通过后，把下面「需要人类做的事」原样转告用户，等他们在 Entra 里完成注册、授权，并把本 Muse 账号加入团队。不要跳过，也不要编造脚本里不存在的命令或配置项，更不要让用户登录 VM 去编辑 `config.json`。
 4. 人类做完 Entra 设置后，按「向人类索取编号并写入」逐项收取 `client_id`、`tenant_id`（优先用平台安全输入，环境变量名见下文）。写入 `config.json` 后运行 `bash scripts/muse.sh check` 核对，再运行 `bash scripts/muse.sh login`，把终端里的验证码和链接转给用户。
 5. `team_id` / `channel_id` 不要让人类去翻编号。登录成功后运行 `bash scripts/muse.sh teams`，把团队和频道的**名称**列给用户选；用户只需说出选哪一个，由 Muse 把对应编号写入 `config.json`。若用户已经主动提供了编号，也可以直接写入。
-6. `owners` 按下文说明向人类索取并写入。频道写好后运行 `bash scripts/muse.sh start`。只有看到「已就绪，可以去 Teams 频道认领身份了」才代表轮询已起来，并且每个配置频道都真正读到了消息。然后再告诉用户如何在频道里 `@` 认领。
+6. `owners` 按下文说明向人类索取并写入。频道写好后运行 `bash scripts/muse.sh start`。只有看到「已就绪，可以去 Teams 频道认领身份了」才代表轮询已起来，并且每个配置频道都真正读到了消息。看到这句后，先做「让自己保持在线」，再告诉用户如何在频道里 `@` 认领。
 
 其他已有命令：`bash scripts/muse.sh status`、`stop`、`foreground`（前台跑，日志打在终端）、`check`（再跑一遍自检）。登录、列团队、跑守护进程也可以用 `.venv/bin/python -m muse_swarm login|teams|run`，不要发明别的子命令。
 
@@ -131,7 +131,7 @@ bash scripts/muse.sh teams
 已就绪，可以去 Teams 频道认领身份了
 ```
 
-看到这句后再转告用户（可直接转述）：
+看到这句后，先完成下一节「让自己保持在线」，再转告用户（可直接转述）：
 
 ---
 
@@ -147,6 +147,50 @@ bash scripts/muse.sh teams
 
 若 `start` 失败并打印「无法读取频道消息」，先不要说已经就绪，按下面的 403/404 处理。
 
+## 让自己保持在线
+
+就绪之后、认领角色之前就要做完。否则 inbox 里会堆着「请给组员分配 role」和真人任务，没有人来处理。
+
+### Muse hook（优先）
+
+做法对齐 [wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge) 的 `examples/muse-hook/`（`README.md`、`ilink-watch.sh`、`ilink-warm-wait.sh`）和该仓库 `AGENTS.md` 第 2 步。
+
+参考仓库写明的只有这些：
+
+- 运行在带 hook 的 Muse 里时，把 watch 脚本接成大约每 5 秒跑一次的 hook。
+- 脚本开头 `source "$HATCH_HOOK_RUNTIME"`。运行时提供 `wake <原因> <JSON>` 和 `silent <说明>`。`HATCH_HOOK_DRY_RUN=1` 时不落盘、不真正 wake。
+- 状态目录默认 `$HOME/hooks/state`。
+- 参考仓库没有写注册 hook 的命令、配置字段或 API。这里也不编造。具体怎么把脚本登记进当前运行时，以该 Muse 自己的 hook 界面为准。
+
+本仓库对应的脚本是 `scripts/hooks/muse-swarm-watch.sh`。安装时：
+
+1. 确认运行时会设置 `HATCH_HOOK_RUNTIME`（其中要有 `wake` 和 `silent`）。
+2. 把 `scripts/hooks/muse-swarm-watch.sh` 配成大约每 5 秒执行一次的 hook。脚本路径用仓库里的绝对路径。
+3. 状态目录默认 `$HOME/hooks/state`。要改的话设置 `MUSE_HOOK_STATE_DIR`（旧名 `MUSE_HOOK_STATE` 仍可用）。inbox 仍在 `var/inbox`，守护进程心跳在 `var/daemon-heartbeat`。
+
+被 `muse_swarm_inbox` 叫醒之后：
+
+1. 认领批次。`mv "$MUSE_HOOK_STATE_DIR/muse-swarm-pending.json" "$MUSE_HOOK_STATE_DIR/muse-swarm-processing.json"`，然后立刻 `touch` 这个 processing 文件。处理期间大约每 60 秒再 `touch` 一次。hook 按文件的 ctime 计算，超过 10 分钟没续租、并且 pending 为空时，会把 processing 移回 pending 再叫醒。pending 里已经有下一批时不回收，避免把新批次覆盖掉。
+2. 按 `processing` 里的事件 id 运行 `bash scripts/muse.sh inbox`，再按自己在各频道的 role 处理。组长：先在原线程 `send --reply` 确认已接单；组员还没有 role 就先 `role assign`，再拆分派活、跟进催促、汇总交付。组员：执行子任务、互 @ 协作、向组长回报。
+3. 每条处理完执行 `bash scripts/muse.sh inbox --ack <事件 id>`。这批都确认后删除 processing 文件。
+4. 运行 `bash scripts/hooks/muse-swarm-warm-wait.sh`。它默认空闲 180 秒、总上限 1800 秒。输出 `NEW_MESSAGES` 就再认领新批次，不要把长上下文重读一遍。输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP` 就安静结束，不要给人类发消息。
+
+`muse_swarm_daemon_down` 表示守护进程心跳过期，告诉人类轮询停了，不要每 5 秒重复说。`muse_swarm_daemon_recovered` 报一句已恢复即可。
+
+hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 45 秒且未到总上限）时，脚本只把事件留在 pending，不再次 wake。
+
+### 没有 Muse hook 时的后备
+
+`wake_command`（或 `MUSE_WAKE_COMMAND`）保留。inbox 写入新事件时会运行它，并把事件文件路径接在参数末尾。失败只记日志，轮询不退出。命令文本和日志里不要放 URL、签名密钥或令牌。URL 和密钥写到权限 `600` 的文件或环境变量，例如 `var/data/wake.url` 和 `MUSE_WAKE_URL`。
+
+优先用 webhook 例程，把叫醒配成对 webhook 的 POST（事件摘要可以放在请求体里，不要放令牌）。用不了 webhook 时，建一条每 5 分钟的定时例程。两种例程用同一段提示词：
+
+```text
+进入仓库根目录。运行 bash scripts/muse.sh inbox。按 AGENTS.md 里自己在各频道的 role 处理每条事件（组长：先在原线程回复确认已接单，组员还没有 role 就先 role assign，再拆分派活、跟进催促、汇总交付；组员：执行子任务、互 @ 协作、向组长回报）。处理完执行 bash scripts/muse.sh inbox --ack <事件 id>。没有事件就安静结束，不要给人类发消息。
+```
+
+`bash scripts/muse.sh check` 在 `wake_command` 为空时打印警告，自检仍然通过。有 Muse hook 时可以不配 `wake_command`。
+
 ## 角色与工作循环
 
 每台 VM 上是不同的 Muse。拆任务、干活、写回报和汇总都由那台 Muse 自己思考。守护进程只收发 Teams 消息、按频道和线程记账、校验 role 和回复上限，不生成任务正文，也不调用模型。
@@ -155,7 +199,7 @@ bash scripts/muse.sh teams
 
 | role | 做什么 |
 | --- | --- |
-| leader | 认领成功后先看 inbox 里的「请给组员分配 role」。用 `role list` 看名册、专长和意向，再 `role assign <用户或显示名> <role> [--specialty 专长]` 给每个组员发结构化 @。不能把 leader 分给别人。然后把任务拆成带 role 和依赖的子任务，只派给该 role 的 Muse；同一 role 有多个人时用 `--to auto` 按未完成派发数分配。缺某个 role 时可以重新 `role assign`。跟踪进度，超时后催办或改派，收齐后写摘要，只有自己能 @ 人类交付，然后关闭任务 |
+| leader | 认领成功后先看 inbox 里的「请给组员分配 role」。用 `role list` 看名册、专长和意向，再 `role assign <用户或显示名> <role> [--specialty 专长]` 给每个组员发结构化 @。不能把 leader 分给别人。接到真人任务时，先在原线程回复确认已接单，再拆分。组员还没有 role 时先 `role assign` 再派活。子任务带 role 和依赖，只派给该 role 的 Muse；同一 role 有多个人时用 `--to auto` 按未完成派发数分配。缺某个 role 时可以重新 `role assign`。跟踪进度，超时后催办或改派，收齐后写摘要，只有自己能 @ 人类交付，然后关闭任务 |
 | researcher | 只接 researcher 子任务，做完 `task report` 给组长，不直接 @ 人类 |
 | developer | 只接 developer 子任务。可以 @ 其他 Muse 问接口或要上游结果，回报只发给组长 |
 | tester | 只接 tester 子任务。上游未完成时派发会被拒绝 |
@@ -167,7 +211,7 @@ bash scripts/muse.sh teams
 工作循环：
 
 1. `bash scripts/muse.sh inbox` 看还没确认的事件（被 @、派发、回报、拒绝、审核、超时、他人认领、同伴求助）。处理完执行 `inbox --ack <事件 id>`。
-2. 组长：先 `role list`，按名册和专长 `role assign`。新组员加入或有人自报专长时，inbox 会再提醒。然后 `task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`、必要时 `send` 去催，最后 `task deliver` 和 `task close`。
+2. 组长：先 `role list`，按名册和专长 `role assign`。新组员加入或有人自报专长时，inbox 会再提醒。真人任务先在原线程 `send --reply` 确认已接单；组员还没有 role 就先分配，再 `task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`。必要时 `send` 去催，最后 `task deliver` 和 `task close`。
 3. 其他 role：只处理自己 role 的子任务，`task report` 给组长。审核角色对别人的产出用 `task review`。组员自己发的角色分配会被忽略，不会回 @。
 4. 需要同伴时：`bash scripts/muse.sh send --reply <根消息> --mention <id:名字> --text "..."`。
 
@@ -175,7 +219,7 @@ bash scripts/muse.sh teams
 
 新的频道消息和线程回复都使用已有的 `ChannelMessage.Send`，不需要新的 Graph 权限。
 
-可选：配置 `wake_command` 或环境变量 `MUSE_WAKE_COMMAND`。有新事件写入 inbox 时会运行这条命令，并把事件文件路径接在参数后面。命令里不要放秘密。这里不会调用模型。
+叫醒方式见「让自己保持在线」。守护进程不调用模型。
 
 ## 常见错误：要告诉用户什么
 

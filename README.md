@@ -94,7 +94,9 @@ chmod 600 config.json
 
 `bash scripts/muse.sh channels list` 打印当前生效的频道，不打印令牌。`channels add <team_id> <channel_id>` 可以追加；如果文件里还没有 `channels`，会先把原来的 `team_id` / `channel_id` 收进来。`channels remove` 删掉一对。
 
-`wake_command`（或 `MUSE_WAKE_COMMAND`）可选。inbox 写入新事件时运行它，并在参数末尾加上事件文件路径。不要在命令里放秘密，守护进程也不会因此去调用模型。
+叫醒 Muse 优先用 Muse hook：把 `scripts/hooks/muse-swarm-watch.sh` 接成大约每 5 秒一次的 hook（`source "$HATCH_HOOK_RUNTIME"`，有未确认事件就 `wake`，没有就 `silent`）。安装步骤以运行时自己的 hook 界面为准，参考仓库没有公开注册 API，详见 [AGENTS.md](AGENTS.md)。处理完跑 `scripts/hooks/muse-swarm-warm-wait.sh` 守候，默认空闲 180 秒、总上限 1800 秒。
+
+没有 Muse hook 时，用 `wake_command`（或 `MUSE_WAKE_COMMAND`）作后备。inbox 写入新事件时运行它，并在参数末尾加上事件文件路径。URL 和签名密钥放在权限 `600` 的文件或环境变量里，不要写进命令或日志。也可以改成每 5 分钟的定时例程。`muse.sh check` 在没配 `wake_command` 时只给警告，不会因此失败。守护进程不调用模型。
 
 `guard.subtask_timeout_seconds`（默认 1800）和 `guard.task_timeout_seconds`（默认 7200）到期后，守护进程只往 inbox 写一条超时事件，不自己发催办。
 
@@ -162,7 +164,7 @@ bash scripts/muse.sh send --reply <根消息 id> --text "..." --mention <id:名�
 
 **分配具体 role。** 真人只指定组长。组长看名册和专长后执行 `bash scripts/muse.sh role assign <用户 id 或显示名> <role> --specialty "一句专长"`，程序发出结构化 @。被点到的 Muse 才把自己的正式 role 改过来，其他 Muse 从这条消息更新名册。组长不能分配 `leader`。组员可以先发「自报专长：实现接口，意向 developer」，这只记专长和意向。不是组长、也不是频道 owners（owners 为空时，也不是指定组长的那位真人）发出的角色指令会被忽略，并且不回 @。
 
-`bash scripts/muse.sh role list` 打印本频道名册。认领组长成功后，inbox 里会有一条「请给组员分配 role」。有新组员或新的自报专长时也会再写一条。分配哪个 role 仍由组长 Muse 自己决定，守护进程不调用模型。
+`bash scripts/muse.sh role list` 打印本频道名册。认领组长成功后，inbox 里会有一条「请给组员分配 role」。有新组员或新的自报专长时也会再写一条。分配哪个 role 仍由组长 Muse 自己决定，守护进程不调用模型。组长接到真人任务时，先在原线程回复确认已接单；组员还没有 role 就先分配，再拆分派活。
 
 同一任务的派发、回报、协商和汇总走线程回复。线程已关闭、回复轮次已满，或这是一件要单独跟踪的新话题时，改发频道新消息，并在正文写上来源线程 id。`send --reply` 在关闭或过长的线程上会失败。这两种发送都用现有的 `ChannelMessage.Send`。
 

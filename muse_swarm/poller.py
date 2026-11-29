@@ -7,6 +7,7 @@ import signal
 import sys
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from muse_swarm import texts
@@ -19,6 +20,16 @@ from muse_swarm.inbox import sweep_timeouts
 from muse_swarm.logging_setup import get_logger, redact
 
 logger = get_logger()
+
+
+def touch_daemon_heartbeat(data_dir: Path) -> None:
+    """Refresh the file the Muse hook uses to see that this process is alive."""
+    path = Path(data_dir) / "daemon-heartbeat"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    except OSError as exc:
+        logger.warning("无法更新守护进程心跳：%s", exc)
 
 
 class ChannelAccessError(Exception):
@@ -112,9 +123,11 @@ class Poller:
             return 1
         print(texts.READY_MESSAGE, flush=True)
         logger.info(texts.READY_MESSAGE)
+        touch_daemon_heartbeat(self.settings.data_dir)
         attempt = 0
         while not self._stop:
             try:
+                touch_daemon_heartbeat(self.settings.data_dir)
                 self.poll_once()
                 attempt = 0
                 self._sleep(sleep, poll_delay(self.settings.poll_interval_seconds))
@@ -136,6 +149,7 @@ class Poller:
 
     def poll_once(self, now: datetime | None = None) -> int:
         now = now or datetime.now(timezone.utc)
+        touch_daemon_heartbeat(self.settings.data_dir)
         handled = 0
         for channel in self.settings.channels:
             handled += self._poll_channel(channel.team_id, channel.channel_id, now)
@@ -252,10 +266,14 @@ class Poller:
 
     def _sleep(self, sleeper: Any, seconds: float) -> None:
         remaining = max(0.0, seconds)
+        ticks = 0
         while remaining > 0 and not self._stop:
+            if ticks % 60 == 0:
+                touch_daemon_heartbeat(self.settings.data_dir)
             step = min(0.5, remaining)
             sleeper(step)
             remaining -= step
+            ticks += 1
 
 
 def _needs_replies(

@@ -71,6 +71,7 @@ def test_poll_once_dedups_and_sees_replies(tmp_path):
     assert len(graph.sent) == 1
     assert state.channel("team", "channel")["members"][0]["status"] == "confirmed"
     assert poller.poll_once(now=NOW) == 0
+    assert (tmp_path / "daemon-heartbeat").is_file()
 
 
 def test_run_announces_ready_before_polling(tmp_path, capsys, monkeypatch):
