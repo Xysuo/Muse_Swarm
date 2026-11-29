@@ -47,7 +47,7 @@ rmdir var/config 2>/dev/null || true
 if [[ ! -f config.json ]]; then
   cp config.example.json config.json
   chmod 600 config.json
-  echo "已生成 config.json。请填写 client_id、tenant_id、team_id、channel_id。"
+  echo "已生成空的 config.json（权限 600）。不要让用户登录本机改这个文件；向人类索取编号后由 Muse 写入，做法见 AGENTS.md。"
 fi
 
 chmod 755 scripts/setup.sh scripts/muse.sh
@@ -56,11 +56,13 @@ echo "开始本地自检..."
 .venv/bin/python -m muse_swarm check
 
 echo
-echo "本地前置已完成。下一步请按 AGENTS.md（人类说明见 README.md）完成："
-echo "  1. 在 Entra 管理中心注册公共客户端应用，开启「允许公共客户端流」，"
-echo "     添加委托权限并请管理员同意（含 ChannelMember.Read.All）。"
-echo "  2. 把 client_id、tenant_id 写入 config.json；建议同时填写 owners（你的用户 id）。"
-echo "  3. 确认本 Muse 的 Microsoft 365 账号已加入目标团队。"
-echo "  4. 运行 bash scripts/muse.sh login，用本账号完成设备码登录。"
-echo "  5. 如还不知道团队/频道 ID，登录后运行 bash scripts/muse.sh teams，再写入 config.json。"
-echo "  6. 运行 bash scripts/muse.sh start，看到「已就绪，可以去 Teams 频道认领身份了」后再去频道 @ 认领。"
+echo "本地前置已完成。下一步请按 AGENTS.md（人类说明见 README.md）继续："
+echo "  1. 请人类在 Entra 管理中心注册公共客户端应用，开启「允许公共客户端流」，"
+echo "     添加 7 项委托权限并请管理员同意（含 ChannelMember.Read.All），"
+echo "     并把本 Muse 的 Microsoft 365 账号加入目标团队。"
+echo "  2. 完成 Entra 设置后，用平台的安全输入向人类逐项索取编号（不必登录本机改文件）。"
+echo "     先要 client_id、tenant_id，写入 config.json 后运行 bash scripts/muse.sh check，再 login。"
+echo "     本项目是 public client + 设备码登录，永远不要向人类索取密码、client secret 或 token。"
+echo "  3. 登录后运行 bash scripts/muse.sh teams，把团队/频道名称列给人类选，由 Muse 写入。"
+echo "  4. owners 写入人类的 Azure AD 对象 ID（代码按对象 ID 精确匹配；teams 不会列出成员）。"
+echo "  5. 运行 bash scripts/muse.sh start，看到「已就绪，可以去 Teams 频道认领身份了」后再请人类去频道 @ 认领。"

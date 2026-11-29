@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import os
 import sys
-from pathlib import Path
 from typing import Any
 
 import requests
@@ -124,9 +123,11 @@ def _check_config(settings: Settings, result: CheckResult) -> None:
     if not settings.channels:
         missing.append("team_id/channel_id")
     if missing:
-        where = settings.config_path or Path("config.json")
         result.hint(
-            f"配置尚未填完（{', '.join(missing)}）。编辑 {where} 后再 login / start。这不影响环境自检。"
+            "配置不完整（"
+            + ", ".join(missing)
+            + "）：请由 Muse 向用户索取缺失的编号并写入 config.json"
+            "（或设置 MUSE_* 环境变量）后再 login / start。这不影响环境自检。"
         )
     else:
         result.ok("配置已包含应用、租户和频道")
