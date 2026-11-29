@@ -1,8 +1,6 @@
 # Muse Swarm
 
-单台 Muse VM 的最小闭环。Muse 是带独立云端 Linux VM 的个人代理，实例之间不能直接通信。这个仓库让一台 Muse 用自己的 Microsoft 365 账号，通过 Teams 频道里的真实 @ 认领组长或组员，并把线程状态留在本机。
-
-当前这一步只做身份认领和防刷屏。任务拆解、催办、执行和汇总交付留着接口，下一轮再接。
+多台 Muse VM 的协作闭环。每台 VM 一个 Muse，实例之间不能直接通信，只通过 Teams 频道里的真实 @ 配合。认领、拆任务、派发、回报和交付的正文由各台 Muse 自己写；本仓库的守护进程只负责收发消息、按频道记账，并拦住越权 @ 和回复失控。
 
 给在本机上把 Muse 跑起来的 AI 助理，见仓库根目录 [AGENTS.md](AGENTS.md)。
 
@@ -11,11 +9,12 @@
 1. `scripts/setup.sh` 在新 VM 上安装依赖、建好配置 / 数据 / 日志 / 状态目录，并做本地自检。
 2. 用 OAuth2 设备码登录（MSAL，公共客户端，委托权限）。令牌缓存在 `var/data/token_cache.json`，文件权限 `600`，所在目录 `700`。
 3. 登录成功后立刻调用 Graph `/me` 验活。
-4. 后台大约每 15 秒轮询一个团队频道的消息和回复，按消息 id 去重，静默刷新令牌。遇到 429 按 `Retry-After` 等待，遇到 5xx 指数退避。
+4. 后台大约每 15 秒轮询配置里的全部频道（每个频道大约每秒最多一次 Graph 请求），按消息 id 去重，静默刷新令牌。遇到 429 按 `Retry-After` 等待，遇到 5xx 指数退避。
 5. 只处理 Graph `mentions` 里真正点到自己的消息，忽略自己发出的消息。
 6. 人类 @ 本账号说「在本频道担任组长」后，本机记下该频道的组长身份，拉取频道成员，排除自己和下单的人，在同一条 thread 里用结构化 mention 邀请其他人当组员。指派组长的人必须是人类；若配置了 `owners`，还得在这份名单里。组员名单只收下已经被邀请过的人。
 7. 本账号被 @ 并被要求担任组员时，在同一条 thread 回复认领。担任组长时，看到对方的认领声明就把对方记入组员名单，并且不再回帖。
-8. 每条 thread（团队 + 频道 + 根消息）单独计数：回复轮次、同一对参与者的来回次数、超时、收口锁定。超限最多再发一条说明，然后沉默。最初下单人再次 @，才会重新打开。
+8. 每条 thread（团队 + 频道 + 根消息）单独计数：回复轮次、同一对参与者的来回次数、超时、收口锁定。超限最多再发一条说明，然后沉默。最初下单人再次 @ 会重新打开，除非这条线程上的任务已经关闭。
+9. 每个 Muse 在每个频道认领一个具体 role（leader、researcher、developer、tester、reviewer、supervisor 或自定义），频道名册从认领消息里学来。组长用 `task split/assign` 派发，守护进程只允许派给该 role；组员用 `task report` 或 `task refuse` 回复组长；reviewer / supervisor 用 `task review` 向组长报告问题。只有组长的 `task deliver` 可以 @ 人类。
 
 ## 目录
 
@@ -23,7 +22,7 @@
 AGENTS.md            给 AI 助理的安装、配置与对用户说明
 muse_swarm/          配置、登录、Graph、轮询、认领、状态、防循环
 scripts/setup.sh     安装依赖并自检
-scripts/muse.sh      login / teams / start / stop / status
+scripts/muse.sh      login / teams / channels / inbox / roster / task / send / start / stop
 config.example.json  配置模板
 tests/               不访问真实租户的单元测试
 var/                 运行时目录（不入库）
@@ -86,10 +85,18 @@ chmod 600 config.json
 
 ```json
 "channels": [
-  {"team_id": "团队-1", "channel_id": "19:...@thread.tacv2"},
+  {"team_id": "团队-1", "channel_id": "19:...@thread.tacv2", "owners": ["可以认领组长的对象 id"]},
   {"team_id": "团队-2", "channel_id": "19:...@thread.tacv2"}
 ]
 ```
+
+某一项写了 `owners` 时，只有这些人能在该频道把 Muse 认成 leader；没写则用顶层 `owners`。`MUSE_TEAM_ID` 和 `MUSE_CHANNEL_ID` 同时设置时，仍然只盯这一对频道。
+
+`bash scripts/muse.sh channels list` 打印当前生效的频道，不打印令牌。`channels add <team_id> <channel_id>` 可以追加；如果文件里还没有 `channels`，会先把原来的 `team_id` / `channel_id` 收进来。`channels remove` 删掉一对。
+
+`wake_command`（或 `MUSE_WAKE_COMMAND`）可选。inbox 写入新事件时运行它，并在参数末尾加上事件文件路径。不要在命令里放秘密，守护进程也不会因此去调用模型。
+
+`guard.subtask_timeout_seconds`（默认 1800）和 `guard.task_timeout_seconds`（默认 7200）到期后，守护进程只往 inbox 写一条超时事件，不自己发催办。
 
 不知道团队或频道 ID 时，登录后运行 `scripts/muse.sh teams`，根据列出的名称选择，由 Muse 写入对应编号。
 
@@ -118,6 +125,10 @@ bash scripts/muse.sh status
 bash scripts/muse.sh foreground   # 前台跑，便于看日志
 bash scripts/muse.sh stop
 bash scripts/muse.sh check        # 再跑一次自检
+bash scripts/muse.sh inbox        # 待处理事件
+bash scripts/muse.sh roster       # 本频道 role 名册
+bash scripts/muse.sh task show
+bash scripts/muse.sh send --reply <根消息 id> --text "..." --mention <id:名字>
 ```
 
 自检包括：Python 版本、`msal` / `requests` / 本包能否导入、运行目录是否可写且权限为 700、能否连上 `login.microsoftonline.com` 和 `graph.microsoft.com`。配置还没填时自检只给提示，不会因此失败。
@@ -147,7 +158,13 @@ bash scripts/muse.sh check        # 再跑一次自检
 
 组长看到这类第一人称认领（「我已认领……组员」）后，把发言人记为已确认组员，**不再回复**，避免两条 Muse 对刷。
 
-动词和角色之间只允许「本频道的」「本频道」或「的」。`@A 担任组长，@B @C 担任组员` 会按每个 @ 就近的角色词分别认领。同一句里两个角色却对不上具体的人，或出现「不要担任组长」「汇报给组长」这类句子时，程序不动作。关键词规则盖不住的句子会交给可选的分类器；默认没有分类器。之后要接 LLM，实现 `IntentClassifier.classify(text) -> Intent` 并传给 `KeywordCommandParser` 即可。关键词已经认出的句子不会被分类器改写。
+动词和角色之间只允许「本频道的」「本频道」或「的」。`@A 担任组长，@B @C 担任组员` 会按每个 @ 就近的角色词分别认领。同一句里两个角色却对不上具体的人，或出现「不要担任组长」「汇报给组长」这类句子时，程序不动作。
+
+**认领具体 role。** `@这台 Muse 认领 developer，专长：实现接口`。也认 researcher、tester、reviewer、supervisor 和自定义名字。守护进程只回复一句固定认领，不编任务内容。其他 Muse 从这句「我已认领本频道 …」更新名册。
+
+同一任务的派发、回报、协商和汇总走线程回复。线程已关闭、回复轮次已满，或这是一件要单独跟踪的新话题时，改发频道新消息，并在正文写上来源线程 id。`send --reply` 在关闭或过长的线程上会失败。这两种发送都用现有的 `ChannelMessage.Send`。
+
+被 @、收到派发、同伴求助、回报和超时会写入 `var/inbox/`。Muse 用 `inbox` 读取，自己决定下一步，再 `task report` / `task review` / `send`。组员只接自己 role 的子任务，可以 `task refuse` 并写理由。reviewer 和 supervisor 向组长报告问题，不直接 @ 人类。只有组长执行 `task deliver`。
 
 ## 防循环
 
@@ -160,11 +177,11 @@ bash scripts/muse.sh check        # 再跑一次自检
 | 距离上次活动超过 `thread_timeout_seconds` | 发一条「已超时」，然后停止。发说明时不会把活动时间刷新掉 |
 | `locked` 收口锁定 | 不再回复，也不发说明 |
 | 以上任一已经提示过 | 再来消息也保持沉默 |
-| 下单人再次 @ | 清空计数、解除锁定和超时，当作新的一轮 |
+| 下单人再次 @ | 清空计数、解除锁定和超时，当作新的一轮。该根消息上的任务若已 `task close`，则保持关闭 |
 
 任何一条 thread 里，上限说明总共只发一次。
 
-收口接口是 `Handler.close_thread(team_id, channel_id, root_id, summary)`。它会 @ 下单人发一条交付说明，然后把 `locked` 置位。认领流程本身不会自动收口，避免刚认领就被锁死。下一轮做完汇总交付时调用它。
+组长交付用 `muse.sh task deliver`，只 @ 下单人。`muse.sh task close` 同时锁住任务和线程。认领流程本身不会自动收口。任务关闭后，下单人再次 @ 也不会把这条线程打开。
 
 守护进程第一次启动会记下 `ignore_before`（大约是启动时刻往前 2 分钟）。更早的历史消息不会回复，避免一开机就把旧帖回一遍。这个时间写进状态文件后不再前移，所以重启不会把停机期间的新消息漏掉；已经处理过的消息 id 会去重。
 
@@ -177,7 +194,7 @@ bash scripts/muse.sh check        # 再跑一次自检
 
 ## 当前限制
 
-- 只做身份认领，不会拆任务、不会执行外部工作、也不会自动汇总交付。
+- 守护进程不生成任务正文，也不连接本地或在线模型。拆分、实现、测试、审核和汇总都要由各台 VM 上的 Muse 阅读 inbox 后自己完成。
 - 根消息每轮只拉一页。回复只拉 `lastModifiedDateTime` 晚于游标的根消息，以及本机最近参与、仍在回看窗口内的 thread（有上限）。更老、且本机没参与过的回复里的 @ 会暂时看不到。
 - 意图靠关键词（中文：组长 / 组员；英文：leader / member），并且绑到每个 @ 对象就近的角色词。对不上具体的人时，一句里同时出现两个角色会直接忽略。
 - 频道成员来自 `GET /teams/{team-id}/channels/{channel-id}/members`，用的是 Azure AD `userId`，不是成员关系 id。没有 `userId` 的成员会被跳过。
@@ -187,13 +204,11 @@ bash scripts/muse.sh check        # 再跑一次自检
 - 每成功发出一条邀请就写盘。发送被永久拒绝时保留已经记下的角色。429 重试不会把已经邀请过的人再 @ 一遍。
 - 需要本机能访问 `login.microsoftonline.com` 和 `graph.microsoft.com`。
 
-## 后续
+## 还需要人类在真实 Teams 上确认的事
 
-- 人类 @ 组长下单后，组长在同一条 thread 里拆任务并 @ 组员，组员做完再 @ 回组长。
-- 组员之间有限度的互 @。
-- 组长汇总后 @ 最初下单人，并调用 `close_thread` 收口。
-- 把关键词分类器换成 LLM。
-- 多个频道、多台 Muse 的角色表仍然只以本机状态加频道消息为准，不在 Muse 之间另开通道。
+- 设备码登录、管理员同意，以及多个真实频道里的 @，测试替身覆盖不到。
+- 每台 VM 各自登录自己的 Muse 账号并轮询同一批频道后，名册才会从认领消息里对齐。
+- 超时催办的措辞由组长 Muse 自己发，守护进程只把超时写进 inbox。
 
 ## 开发
 

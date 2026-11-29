@@ -140,6 +140,31 @@ class GraphClient:
             json_body=body,
         )
 
+    def send_message(
+        self,
+        team_id: str,
+        channel_id: str,
+        html: str,
+        mentions: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Post a new channel root message.
+
+        Same ChannelMessage.Send permission as send_reply. Use this when the
+        task thread is closed or already at the reply-round cap, or when the
+        Muse is starting a topic that must be tracked on its own. The body
+        should cite the source thread id.
+        """
+        body: dict[str, Any] = {
+            "body": {"contentType": "html", "content": html},
+        }
+        if mentions:
+            body["mentions"] = mentions
+        return self._request(
+            "POST",
+            f"/teams/{team_id}/channels/{channel_id}/messages",
+            json_body=body,
+        )
+
     def _paged(self, url: str, params: dict[str, str] | None = None, limit_pages: int = 1) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         next_url: str | None = url

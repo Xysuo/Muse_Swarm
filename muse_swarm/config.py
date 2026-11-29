@@ -30,6 +30,7 @@ MIN_POLL_SECONDS = 5
 class ChannelRef:
     team_id: str
     channel_id: str
+    owners: tuple[str, ...] = ()
 
 
 @dataclass
@@ -37,6 +38,8 @@ class GuardSettings:
     max_replies_per_thread: int = 12
     max_pingpong: int = 4
     thread_timeout_seconds: int = 7200
+    subtask_timeout_seconds: int = 1800
+    task_timeout_seconds: int = 7200
 
 
 @dataclass
@@ -57,6 +60,7 @@ class Settings:
     owners: tuple[str, ...] = ()
     min_request_interval_seconds: float = 0
     recent_thread_limit: int = 10
+    wake_command: str = ""
 
     @property
     def scopes(self) -> list[str]:
@@ -79,6 +83,10 @@ class Settings:
     def log_path(self) -> Path:
         return self.data_dir / "logs" / "muse.log"
 
+    @property
+    def inbox_dir(self) -> Path:
+        return self.data_dir / "inbox"
+
     def require_app(self) -> None:
         missing = []
         if not self.client_id:
@@ -97,7 +105,7 @@ class Settings:
         if not self.channels:
             raise SystemExit(
                 "缺少 team_id / channel_id。登录后可运行 scripts/muse.sh teams 查看编号，"
-                "再写入 config.json。"
+                "再由 Muse 写入 config.json，或运行 scripts/muse.sh channels add。"
             )
 
 
@@ -170,6 +178,8 @@ def load_settings(path: Path | None = None) -> Settings:
         max_replies_per_thread=_positive_int(guard_raw.get("max_replies_per_thread"), 12),
         max_pingpong=_positive_int(guard_raw.get("max_pingpong"), 4),
         thread_timeout_seconds=_positive_int(guard_raw.get("thread_timeout_seconds"), 7200),
+        subtask_timeout_seconds=_positive_int(guard_raw.get("subtask_timeout_seconds"), 1800),
+        task_timeout_seconds=_positive_int(guard_raw.get("task_timeout_seconds"), 7200),
     )
 
     data_dir = Path(
@@ -180,6 +190,10 @@ def load_settings(path: Path | None = None) -> Settings:
 
     channels = _channels_from(raw)
     owners = _owners_from(raw)
+    if "MUSE_WAKE_COMMAND" in os.environ:
+        wake_command = os.environ.get("MUSE_WAKE_COMMAND") or ""
+    else:
+        wake_command = str(raw.get("wake_command") or "")
     poll = _positive_float(
         os.environ.get("MUSE_POLL_INTERVAL") or raw.get("poll_interval_seconds"),
         15,
@@ -199,6 +213,7 @@ def load_settings(path: Path | None = None) -> Settings:
         owners=owners,
         min_request_interval_seconds=_non_negative_float(raw.get("min_request_interval_seconds"), 1),
         recent_thread_limit=_positive_int(raw.get("recent_thread_limit"), 10),
+        wake_command=wake_command.strip(),
     )
 
 
@@ -212,7 +227,7 @@ def _channels_from(raw: dict) -> list[ChannelRef]:
             team = str(item.get("team_id") or "").strip()
             channel = str(item.get("channel_id") or "").strip()
             if team and channel:
-                found.append(ChannelRef(team, channel))
+                found.append(ChannelRef(team, channel, owners=_owner_tuple(item.get("owners"))))
     env_team = (os.environ.get("MUSE_TEAM_ID") or "").strip()
     env_channel = (os.environ.get("MUSE_CHANNEL_ID") or "").strip()
     if env_team and env_channel:
@@ -224,3 +239,72 @@ def _channels_from(raw: dict) -> list[ChannelRef]:
     if team and channel:
         return [ChannelRef(team, channel)]
     return []
+
+
+def _owner_tuple(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(str(item).strip() for item in value if str(item).strip())
+
+
+def _read_config_object(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise SystemExit(f"配置文件不是合法 JSON：{path} ({exc})") from exc
+    if not isinstance(raw, dict):
+        raise SystemExit(f"配置文件必须是 JSON 对象：{path}")
+    return raw
+
+
+def _write_config_object(path: Path, raw: dict) -> None:
+    from muse_swarm.secure import secure_write_text
+
+    secure_write_text(path, json.dumps(raw, ensure_ascii=False, indent=2) + "\n")
+
+
+def _channel_items(raw: dict) -> list[dict]:
+    items = raw.get("channels")
+    if isinstance(items, list) and any(isinstance(item, dict) and item.get("team_id") and item.get("channel_id") for item in items):
+        return [item for item in items if isinstance(item, dict)]
+    legacy_team = str(raw.get("team_id") or "").strip()
+    legacy_channel = str(raw.get("channel_id") or "").strip()
+    if legacy_team and legacy_channel:
+        return [{"team_id": legacy_team, "channel_id": legacy_channel}]
+    return []
+
+
+def add_channel(path: Path, team_id: str, channel_id: str, owners: tuple[str, ...] = ()) -> None:
+    team_id = team_id.strip()
+    channel_id = channel_id.strip()
+    if not team_id or not channel_id:
+        raise SystemExit("channels add 需要 team_id 和 channel_id")
+    raw = _read_config_object(path)
+    items = _channel_items(raw)
+    kept = [
+        item
+        for item in items
+        if not (str(item.get("team_id") or "") == team_id and str(item.get("channel_id") or "") == channel_id)
+    ]
+    entry: dict = {"team_id": team_id, "channel_id": channel_id}
+    if owners:
+        entry["owners"] = list(owners)
+    kept.append(entry)
+    raw["channels"] = kept
+    _write_config_object(path, raw)
+
+
+def remove_channel(path: Path, team_id: str, channel_id: str) -> bool:
+    raw = _read_config_object(path)
+    items = _channel_items(raw)
+    kept = [
+        item
+        for item in items
+        if not (str(item.get("team_id") or "") == team_id and str(item.get("channel_id") or "") == channel_id)
+    ]
+    removed = len(kept) != len(items)
+    raw["channels"] = kept
+    _write_config_object(path, raw)
+    return removed

@@ -141,9 +141,41 @@ bash scripts/muse.sh teams
 
 也认「担任组长」「你是本频道的组长」，以及英文 `please act as the leader`、`be the leader`。被邀请的 Muse 被 @ 并看到「担任组员」后会回复认领。一句里可以分别指派，例如 `@A 担任组长，@B @C 担任组员`。
 
+具体分工用 `@这台 Muse 认领 developer，专长：实现接口`。每个频道一个 role，见下一节。
+
 ---
 
 若 `start` 失败并打印「无法读取频道消息」，先不要说已经就绪，按下面的 403/404 处理。
+
+## 角色与工作循环
+
+每台 VM 上是不同的 Muse。拆任务、干活、写回报和汇总都由那台 Muse 自己思考。守护进程只收发 Teams 消息、按频道和线程记账、校验 role 和回复上限，不生成任务正文，也不调用模型。
+
+每个 Muse 在每个频道认领一个 role，并带一句专长。说法是 `@这台 Muse 认领 <role>`，例如 `认领 developer，专长：实现接口`。内置别名：组长/leader、研究员/researcher、开发/developer、测试/tester、审核/reviewer、监督/supervisor。其他名字按自定义 role 保存。名册来自频道里的认领消息（各 VM 不共享磁盘），`bash scripts/muse.sh roster` 都能看到。
+
+| role | 做什么 |
+| --- | --- |
+| leader | 看 inbox，把任务拆成带 role 和依赖的子任务，只派给该 role 的 Muse；同一 role 有多个人时用 `--to auto` 按未完成派发数分配。跟踪进度，超时后催办或改派，收齐后写摘要，只有自己能 @ 人类交付，然后关闭任务 |
+| researcher | 只接 researcher 子任务，做完 `task report` 给组长，不直接 @ 人类 |
+| developer | 只接 developer 子任务。可以 @ 其他 Muse 问接口或要上游结果，回报只发给组长 |
+| tester | 只接 tester 子任务。上游未完成时派发会被拒绝 |
+| reviewer、supervisor | 审核产出、看进度、发现问题。用 `task review` 或自己名下子任务的 `task report` 告诉组长，不向人类交付 |
+| 自定义 role | 只接同名子任务，规则和 developer 相同 |
+
+可以拒绝：`bash scripts/muse.sh task refuse <任务> <子任务> --reason "理由"`。组长只能把子任务派给名册里 role 相符的人；对不上就拒绝，不会发 @。
+
+工作循环：
+
+1. `bash scripts/muse.sh inbox` 看还没确认的事件（被 @、派发、回报、拒绝、审核、超时、他人认领、同伴求助）。处理完执行 `inbox --ack <事件 id>`。
+2. 组长：`task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`、必要时 `send` 去催，最后 `task deliver` 和 `task close`。
+3. 其他 role：只处理自己 role 的子任务，`task report` 给组长。审核角色对别人的产出用 `task review`。
+4. 需要同伴时：`bash scripts/muse.sh send --reply <根消息> --mention <id:名字> --text "..."`。
+
+同一任务里的派发、回报、协商和汇总，留在原线程里回复。新话题、要单独跟踪的任务，或者线程已经关闭、回复轮次已经满了，就发新频道消息，并写上来源线程 id：`send --new --source <根消息> --text "..."`。`--reply` 遇到已关闭或过长的线程会被拒绝。任务关闭后，这条线程不再因下单人再次 @ 而重新打开；新的委托要发新消息。
+
+新的频道消息和线程回复都使用已有的 `ChannelMessage.Send`，不需要新的 Graph 权限。
+
+可选：配置 `wake_command` 或环境变量 `MUSE_WAKE_COMMAND`。有新事件写入 inbox 时会运行这条命令，并把事件文件路径接在参数后面。命令里不要放秘密。这里不会调用模型。
 
 ## 常见错误：要告诉用户什么
 

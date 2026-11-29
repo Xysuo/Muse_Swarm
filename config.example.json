@@ -3,7 +3,9 @@
   "tenant_id": "",
   "team_id": "",
   "channel_id": "",
+  "channels": [],
   "owners": [],
+  "wake_command": "",
   "poll_interval_seconds": 15,
   "min_request_interval_seconds": 1,
   "message_page_size": 20,
@@ -13,6 +15,8 @@
   "guard": {
     "max_replies_per_thread": 12,
     "max_pingpong": 4,
-    "thread_timeout_seconds": 7200
+    "thread_timeout_seconds": 7200,
+    "subtask_timeout_seconds": 1800,
+    "task_timeout_seconds": 7200
   }
 }

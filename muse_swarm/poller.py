@@ -15,6 +15,7 @@ from muse_swarm.config import Settings
 from muse_swarm.graph import ClientError, GraphAuthError, RateLimitError, ServerError, TransientError
 from muse_swarm.guard import parse_dt
 from muse_swarm.handler import Handler
+from muse_swarm.inbox import sweep_timeouts
 from muse_swarm.logging_setup import get_logger, redact
 
 logger = get_logger()
@@ -93,6 +94,10 @@ class Poller:
         self.handler.self_id = str(me.get("id") or self.handler.self_id)
         display = me.get("displayName") or me.get("userPrincipalName") or self.handler.self_id
         logger.info("已登录 %s (%s)", display, self.handler.self_id)
+        if self.state.data.get("self_id") != self.handler.self_id or self.state.data.get("self_name") != display:
+            self.state.data["self_id"] = self.handler.self_id
+            self.state.data["self_name"] = display
+            self.state.save()
         now = datetime.now(timezone.utc)
         self.state.ensure_ignore_before(now, self.settings.startup_skew_seconds)
         try:
@@ -134,6 +139,7 @@ class Poller:
         handled = 0
         for channel in self.settings.channels:
             handled += self._poll_channel(channel.team_id, channel.channel_id, now)
+        sweep_timeouts(self.state, self.settings, now)
         return handled
 
     def _load_me(self, sleep: Any) -> dict[str, Any]:

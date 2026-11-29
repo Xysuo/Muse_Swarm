@@ -1,0 +1,97 @@
+"""Per-channel role claims parsed from Teams text.
+
+Each Muse claims one concrete role in each channel. The roster is learned from
+those messages, because VMs do not share a filesystem.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+from muse_swarm.mentions import html_to_text
+
+# Canonical role names. Chinese aliases map onto these; anything else is kept
+# as a custom role token.
+_ALIASES = {
+    "组长": "leader",
+    "leader": "leader",
+    "组员": "member",
+    "member": "member",
+    "研究员": "researcher",
+    "researcher": "researcher",
+    "开发": "developer",
+    "开发者": "developer",
+    "developer": "developer",
+    "测试": "tester",
+    "测试员": "tester",
+    "tester": "tester",
+    "审核": "reviewer",
+    "审核员": "reviewer",
+    "reviewer": "reviewer",
+    "监督": "supervisor",
+    "监督员": "supervisor",
+    "supervisor": "supervisor",
+}
+
+REVIEW_ROLES = frozenset({"reviewer", "supervisor"})
+
+_SPECIALTY = re.compile(r"(?:专长|擅长)\s*[:：]?\s*(.+)$")
+_SELF_CHANNEL = re.compile(r"我已认领本频道\s*([^\s。，,]+)")
+_SELF_SHORT = re.compile(r"我认领\s*([^\s。，,]+)")
+# A bare 「认领 <role>」 while this Muse is @-mentioned is an instruction for
+# us, not a first-person announcement. 「已认领」 is excluded so the invite
+# text 「我已认领本频道组长」 is not treated as an order.
+_ORDER = re.compile(r"(?<!已)认领\s*([^\s。，,]+)")
+
+
+@dataclass(frozen=True)
+class RoleClaim:
+    role: str
+    specialty: str
+    kind: str  # "self" (speaker already holds it) or "order" (speaker assigns us)
+
+
+def normalize_role(token: str) -> str:
+    cleaned = (token or "").strip()
+    if cleaned.endswith("身份") and len(cleaned) > 2:
+        cleaned = cleaned[: -len("身份")]
+    if cleaned in _ALIASES:
+        return _ALIASES[cleaned]
+    lowered = cleaned.lower()
+    if lowered in _ALIASES:
+        return _ALIASES[lowered]
+    return cleaned
+
+
+def is_review_role(role: str | None) -> bool:
+    return bool(role) and role in REVIEW_ROLES
+
+
+def parse_role_claim(text: str) -> RoleClaim | None:
+    """Return a role claim, or None when the text is not a claim.
+
+    「我已认领本频道组员身份」 stays a member announcement. 「@Muse 认领 developer」
+    is an order for the mentioned Muse. A specialty may follow 专长 or 擅长.
+    """
+    plain = html_to_text(text)
+    if not plain or "认领" not in plain:
+        return None
+    specialty = ""
+    spec = _SPECIALTY.search(plain)
+    if spec:
+        specialty = spec.group(1).strip()
+        plain = plain[: spec.start()].rstrip(" ，,。:：")
+    match = _SELF_CHANNEL.search(plain)
+    kind = "self"
+    if match is None:
+        match = _SELF_SHORT.search(plain)
+    if match is None:
+        match = _ORDER.search(plain)
+        kind = "order"
+    if match is None:
+        return None
+    role = normalize_role(match.group(1))
+    if not role:
+        return None
+    return RoleClaim(role, specialty, kind)
