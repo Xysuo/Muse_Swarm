@@ -175,7 +175,9 @@ bash scripts/muse.sh teams
 3. 每条处理完执行 `bash scripts/muse.sh inbox --ack <事件 id>`。这批都确认后删除 processing 文件。
 4. 运行 `bash scripts/hooks/muse-swarm-warm-wait.sh`。它默认空闲 180 秒、总上限 1800 秒。输出 `NEW_MESSAGES` 就再认领新批次，不要把长上下文重读一遍。输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP` 就安静结束，不要给人类发消息。
 
-`muse_swarm_daemon_down` 表示守护进程心跳过期，告诉人类轮询停了，不要每 5 秒重复说。`muse_swarm_daemon_recovered` 报一句已恢复即可。
+守护进程心跳过期时，hook 先尝试自己拉起：后台执行 `scripts/muse.sh start`，用单独的锁避免重复启动，5 分钟内最多 3 次。启动成功就不再叫醒人类。只有启动失败或超过次数，才 `wake muse_swarm_daemon_down`，并且只说一次。心跳恢复后 `muse_swarm_daemon_recovered` 报一句已恢复即可。
+
+`muse_swarm_daemon_down` 表示自动重启没有把轮询拉起来。告诉人类轮询停了，不要每 5 秒重复说。
 
 hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 45 秒且未到总上限）时，脚本只把事件留在 pending，不再次 wake。
 
@@ -189,7 +191,7 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 进入仓库根目录。运行 bash scripts/muse.sh inbox。按 AGENTS.md 里自己在各频道的 role 处理每条事件（组长：先在原线程回复确认已接单，组员还没有 role 就先 role assign，再拆分派活、跟进催促、汇总交付；组员：执行子任务、互 @ 协作、向组长回报）。处理完执行 bash scripts/muse.sh inbox --ack <事件 id>。没有事件就安静结束，不要给人类发消息。
 ```
 
-`bash scripts/muse.sh check` 在 `wake_command` 为空时打印警告，自检仍然通过。有 Muse hook 时可以不配 `wake_command`。
+`bash scripts/muse.sh check` 只在两件事都不成立时警告，自检仍然通过：hook 状态目录（默认 `$HOME/hooks/state`，或 `MUSE_HOOK_STATE_DIR`）里没有 watch 脚本最近约 60 秒内运行过的痕迹，并且 `wake_command` 也是空的。警告会同时写出这两种配法。hook 最近跑过，或已经配置了 `wake_command`，都不警告。
 
 ## 角色与工作循环
 
@@ -214,12 +216,39 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 2. 组长：先 `role list`，按名册和专长 `role assign`。新组员加入或有人自报专长时，inbox 会再提醒。真人任务先在原线程 `send --reply` 确认已接单；组员还没有 role 就先分配，再 `task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`。必要时 `send` 去催，最后 `task deliver` 和 `task close`。
 3. 其他 role：只处理自己 role 的子任务，`task report` 给组长。审核角色对别人的产出用 `task review`。组员自己发的角色分配会被忽略，不会回 @。
 4. 需要同伴时：`bash scripts/muse.sh send --reply <根消息> --mention <id:名字> --text "..."`。
+5. inbox 里找不到本该在的派发时，先 `task show`，再 `bash scripts/muse.sh resync --since 30m` 按消息 id 回补停机期间的频道消息和回复。守护进程自己会在心跳过期后由 hook 重启，不必先停掉它再改 role 或任务；状态文件有跨进程锁，后写入的修改会和磁盘上的最新内容合并。
 
 同一任务里的派发、回报、协商和汇总，留在原线程里回复。新话题、要单独跟踪的任务，或者线程已经关闭、回复轮次已经满了，就发新频道消息，并写上来源线程 id：`send --new --source <根消息> --text "..."`。`--reply` 遇到已关闭或过长的线程会被拒绝。任务关闭后，这条线程不再因下单人再次 @ 而重新打开；新的委托要发新消息。
 
 新的频道消息和线程回复都使用已有的 `ChannelMessage.Send`，不需要新的 Graph 权限。
 
 叫醒方式见「让自己保持在线」。守护进程不调用模型。
+
+## 组长如何处理真人的自然语言指令
+
+守护进程不解析这些话的含义，只把 @ 到组长的消息放进 inbox。意图由这台 Muse 自己理解，再调用下面已有的命令。不要发明新的子命令。
+
+先看这句话落在哪。任务 id 就是该任务根消息的 id。真人在这条已有任务线程里的追问、催办、改要求、补充，都属于该任务，不要再 `task split` 出一个新任务。频道里新开的一条消息，或者明确是另一件事，才是新任务：先在新线程回复已收到，再按上面的工作循环拆分派发。
+
+每条人类指令都先在原线程短回复已收到，再行动。回复真人时不要 `--mention` 下单人；只有 `task deliver` 可以 @ 人类。
+
+```bash
+bash scripts/muse.sh send --reply <根消息 id> --text "已收到"
+```
+
+线程已关闭或回复轮次已满时，这条会被拒绝。改用 `send --new --source <根消息 id> --text "..."`。
+
+对照（都在已回复「已收到」之后）：
+
+- **组员没收到 / 重新派发。** `bash scripts/muse.sh task show <任务 id>` 看子任务状态。还没派出、被拒绝、或要换一位同 role 的人时，`bash scripts/muse.sh task assign <任务 id> <子任务 id> --to <用户 id>`（或 `--to auto`）。这条会在原任务线程 @ 组员。若命令回答「已经派给该 Muse，不会重复 @」，说明状态里已经派给这个人，不要反复执行同一条 assign；改用 `bash scripts/muse.sh send --reply <根消息 id> --mention <id:名字> --text "..."` 在原线程再 @ 一次。然后在原线程用一句话告诉真人已重派，仍然不要 @ 真人。
+- **进展如何 / 做得怎么样。** `task show <任务 id>` 汇总各子任务的状态、负责人和回报。需要催时，`send --reply <根消息 id> --mention <id:名字> --text "..."` @ 对应组员。然后在原线程用几句话回复真人，不 @ 真人。
+- **加快 / 改要求 / 补充信息。** 没有修改子任务标题或优先级的命令，`task split` 拆过一次就不能再拆。把新要求或要加快的说明用 `send --reply <根消息 id> --mention <id:名字> --text "..."` 发给相关组员，并在原线程回复真人已转告。
+- **取消 / 先停。** 先在任务还开着时 `send --reply` @ 相关组员，请他们停止。然后再 `bash scripts/muse.sh task close <任务 id>`。`task close` 只把任务标成关闭并锁住线程，自己不发消息。关闭之后这条线程不能再 `--reply`。
+- **换人 / 调整分工。** 子任务的 role 在 `task split` 时已经定下，只能派给该 role 的人。同一 role 换人用 `task assign <任务 id> <子任务 id> --to <另一位用户 id>`。改某人的 role 用 `bash scripts/muse.sh role assign <用户或显示名> <role> [--specialty 专长]`。不能把 leader 分给别人。
+- **缺信息、缺权限、缺资源。** 先在原线程问清楚，不要猜。问真人用 `send --reply <根消息 id> --text "..."`，不 @ 真人。需要某位组员时再 `--mention`。涉及 `client_id`、`tenant_id` 或其他凭据时，走「向人类索取编号并写入」里的安全输入。永远不要向人类索取密码、client secret 或 token。
+- **拿不准意图。** 不要拆任务，也不要派发。在原线程用 `send --reply <根消息 id> --text "..."` 用一句话确认对方指的是哪一件事。
+
+组员怀疑自己漏了派单：先 `bash scripts/muse.sh task show`，再 `bash scripts/muse.sh resync --since 30m`。resync 按消息 id 去重，不会把已经处理过的再写进 inbox。改 role、`task deliver`、`task close` 都直接做，不用先停守护进程。状态文件有锁，写入时会先读磁盘上的最新内容再合并。
 
 ## 常见错误：要告诉用户什么
 

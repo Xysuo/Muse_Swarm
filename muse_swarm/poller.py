@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import random
 import signal
 import sys
+import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +51,18 @@ def poll_delay(base: float, unit: float | None = None) -> float:
     return base + spread * unit
 
 
+_RETRYABLE = (
+    RateLimitError,
+    ServerError,
+    TransientError,
+    GraphAuthError,
+    ClientError,
+    TimeoutError,
+    ConnectionError,
+    OSError,
+)
+
+
 def backoff_seconds(exc: Exception, attempt: int) -> float:
     if isinstance(exc, RateLimitError):
         return max(1.0, float(exc.retry_after))
@@ -85,12 +99,24 @@ class Poller:
         self.handler = handler
         self.state = state
         self._stop = False
+        self._stop_signal = 0
         self._last_graph = 0.0
 
     def stop(self) -> None:
         self._stop = True
 
     def run(self, sleeper: Any = None) -> int:
+        previous = threading.excepthook
+        self._install_thread_hook()
+        try:
+            return self._run(sleeper)
+        except Exception:
+            logger.exception("守护进程异常退出")
+            return 1
+        finally:
+            threading.excepthook = previous
+
+    def _run(self, sleeper: Any = None) -> int:
         sleep = sleeper or time.sleep
         self._install_signals()
         try:
@@ -110,7 +136,8 @@ class Poller:
             self.state.data["self_name"] = display
             self.state.save()
         now = datetime.now(timezone.utc)
-        self.state.ensure_ignore_before(now, self.settings.startup_skew_seconds)
+        lookback = int(getattr(self.settings, "replay_lookback_seconds", 0) or self.settings.startup_skew_seconds)
+        self.state.ensure_ignore_before(now, lookback)
         try:
             self._probe_channels()
         except ChannelAccessError as exc:
@@ -125,34 +152,58 @@ class Poller:
         logger.info(texts.READY_MESSAGE)
         touch_daemon_heartbeat(self.settings.data_dir)
         attempt = 0
+        replay = True
         while not self._stop:
             try:
                 touch_daemon_heartbeat(self.settings.data_dir)
-                self.poll_once()
+                self.poll_once(replay_seconds=lookback if replay else 0)
+                replay = False
                 attempt = 0
                 self._sleep(sleep, poll_delay(self.settings.poll_interval_seconds))
-            except (NeedsLogin, LoginError) as exc:
-                print(f"{exc}", file=sys.stderr)
-                logger.error("需要重新登录：%s", exc)
-                return 1
             except ChannelAccessError as exc:
                 print(str(exc), file=sys.stderr)
                 logger.error("%s", exc)
                 return 1
-            except Exception as exc:
+            except (NeedsLogin, LoginError) as exc:
                 wait = backoff_seconds(exc, attempt)
-                logger.warning("轮询失败，将在 %.0f 秒后重试：%s", wait, redact(str(exc)))
+                logger.warning(
+                    "登录态暂不可用，将在 %.0f 秒后重试：%s",
+                    wait,
+                    redact(str(exc)),
+                    exc_info=True,
+                )
                 attempt += 1
                 self._sleep(sleep, wait)
-        logger.info("守护进程已停止")
+            except _RETRYABLE as exc:
+                wait = backoff_seconds(exc, attempt)
+                logger.warning(
+                    "轮询失败，将在 %.0f 秒后重试：%s",
+                    wait,
+                    redact(str(exc)),
+                    exc_info=True,
+                )
+                attempt += 1
+                self._sleep(sleep, wait)
+            except Exception:
+                logger.exception("守护进程异常退出")
+                return 1
+        if self._stop_signal:
+            logger.info("守护进程因信号 %s 退出", self._stop_signal)
+        else:
+            logger.info("守护进程已停止")
         return 0
 
-    def poll_once(self, now: datetime | None = None) -> int:
+    def poll_once(self, now: datetime | None = None, *, replay_seconds: int = 0) -> int:
         now = now or datetime.now(timezone.utc)
         touch_daemon_heartbeat(self.settings.data_dir)
         handled = 0
         for channel in self.settings.channels:
-            handled += self._poll_channel(channel.team_id, channel.channel_id, now)
+            handled += self._poll_channel(
+                channel.team_id,
+                channel.channel_id,
+                now,
+                replay_seconds=replay_seconds,
+            )
         sweep_timeouts(self.state, self.settings, now)
         return handled
 
@@ -180,7 +231,14 @@ class Poller:
                     raise ChannelAccessError(channel.team_id, channel.channel_id, exc.status) from exc
                 raise
 
-    def _poll_channel(self, team_id: str, channel_id: str, now: datetime) -> int:
+    def _poll_channel(
+        self,
+        team_id: str,
+        channel_id: str,
+        now: datetime,
+        *,
+        replay_seconds: int = 0,
+    ) -> int:
         self._pace()
         try:
             roots = self.graph.list_messages(team_id, channel_id, top=self.settings.message_page_size)
@@ -190,60 +248,85 @@ class Poller:
             raise
         cursor = self.state.reply_cursor(team_id, channel_id)
         baseline = self.state.ignore_before()
-        scan_ids: list[str] = []
-        seen: set[str] = set()
-        newest = cursor
-        for root in roots:
-            root_id = str(root.get("id") or "")
-            modified = parse_dt(root.get("lastModifiedDateTime") or root.get("createdDateTime"))
-            if modified is not None and (newest is None or modified > newest):
-                newest = modified
-            if not root_id or root_id in seen:
-                continue
-            if not _needs_replies(modified, cursor, baseline):
-                continue
-            if len(scan_ids) >= self.settings.reply_scan_limit:
-                continue
-            scan_ids.append(root_id)
-            seen.add(root_id)
-        for root_id in self.state.recent_thread_ids(
-            team_id,
-            channel_id,
-            now,
-            self.settings.reply_lookback_hours,
-            limit=self.settings.recent_thread_limit,
-        ):
-            if root_id not in seen and len(scan_ids) < self.settings.reply_scan_limit + self.settings.recent_thread_limit:
-                scan_ids.append(root_id)
-                seen.add(root_id)
-
+        effective = cursor
+        if replay_seconds > 0:
+            floor = now - timedelta(seconds=replay_seconds)
+            if cursor is not None:
+                effective = cursor - timedelta(seconds=replay_seconds)
+                if effective < floor:
+                    floor = effective
+            if baseline is None or baseline > floor:
+                baseline = floor
+        ordered = sorted(
+            roots,
+            key=lambda root: (
+                _root_time(root) or datetime.min.replace(tzinfo=timezone.utc),
+                str(root.get("id") or ""),
+            ),
+        )
         messages = list(roots)
-        for root_id in scan_ids:
+        scanned: set[str] = set()
+        scan_count = 0
+        failed = False
+        covered = cursor
+        for root in ordered:
+            root_id = str(root.get("id") or "")
+            modified = _root_time(root)
+            if not root_id or not _needs_replies(modified, effective, baseline):
+                continue
+            if scan_count >= self.settings.reply_scan_limit:
+                break
+            scan_count += 1
+            scanned.add(root_id)
             self._pace()
             try:
                 messages.extend(self.graph.list_replies(team_id, channel_id, root_id))
             except ClientError as exc:
-                logger.warning("读取回复失败 root=%s %s", root_id, exc)
-        if newest is not None and newest != cursor:
-            self.state.set_reply_cursor(team_id, channel_id, newest)
-            self.state.save()
+                logger.warning("读取回复失败 root=%s %s", root_id, exc, exc_info=True)
+                failed = True
+                break
+            if modified is not None and (covered is None or modified > covered):
+                covered = modified
+        if not failed:
+            recent_added = 0
+            for root_id in self.state.recent_thread_ids(
+                team_id,
+                channel_id,
+                now,
+                self.settings.reply_lookback_hours,
+                limit=self.settings.recent_thread_limit,
+            ):
+                if root_id in scanned or recent_added >= self.settings.recent_thread_limit:
+                    continue
+                recent_added += 1
+                scanned.add(root_id)
+                self._pace()
+                try:
+                    messages.extend(self.graph.list_replies(team_id, channel_id, root_id))
+                except ClientError as exc:
+                    logger.warning("读取回复失败 root=%s %s", root_id, exc, exc_info=True)
+                    failed = True
+                    break
         pending = select_pending(
             messages,
             processed=self.state.processed_ids(),
-            ignore_before=self.state.ignore_before(),
+            ignore_before=baseline,
         )
         handled = 0
+        handle_failed = False
         for message in pending:
             try:
                 self.handler.handle(message, team_id, channel_id, now=now)
             except ClientError as exc:
-                logger.warning("消息处理失败 id=%s %s", message.get("id"), exc)
-                message_id = str(message.get("id") or "")
-                if message_id and not self.state.is_processed(message_id):
-                    self.state.mark_processed(message_id, message.get("createdDateTime"))
-                    self.state.save()
+                logger.warning("消息处理失败 id=%s %s", message.get("id"), exc, exc_info=True)
+                handle_failed = True
             else:
                 handled += 1
+        if not failed and not handle_failed and covered is not None:
+            before = self.state.reply_cursor(team_id, channel_id)
+            self.state.set_reply_cursor(team_id, channel_id, covered)
+            if self.state.reply_cursor(team_id, channel_id) != before:
+                self.state.save()
         return handled
 
     def _pace(self) -> None:
@@ -260,9 +343,22 @@ class Poller:
         def _handle(signum: int, _frame: Any) -> None:
             logger.info("收到信号 %s，准备停止", signum)
             self._stop = True
+            self._stop_signal = signum
 
         signal.signal(signal.SIGTERM, _handle)
         signal.signal(signal.SIGINT, _handle)
+
+    def _install_thread_hook(self) -> None:
+        def _hook(args: threading.ExceptHookArgs) -> None:
+            if args.exc_type is SystemExit:
+                return
+            logger.error(
+                "线程异常，守护进程退出",
+                exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+            )
+            os._exit(1)
+
+        threading.excepthook = _hook
 
     def _sleep(self, sleeper: Any, seconds: float) -> None:
         remaining = max(0.0, seconds)
@@ -274,6 +370,10 @@ class Poller:
             sleeper(step)
             remaining -= step
             ticks += 1
+
+
+def _root_time(root: dict[str, Any]) -> datetime | None:
+    return parse_dt(root.get("lastModifiedDateTime") or root.get("createdDateTime"))
 
 
 def _needs_replies(

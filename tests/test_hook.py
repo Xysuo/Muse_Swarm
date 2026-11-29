@@ -57,6 +57,7 @@ def _prepare(tmp_path: Path) -> tuple[dict[str, str], Path]:
             "TRACE_CALLS": str(calls),
             "MUSE_DAEMON_STALE_SECONDS": "90",
             "MUSE_CLAIM_STALE_SECONDS": "600",
+            "MUSE_DAEMON_START": "false",
         }
     )
     return env, calls
@@ -228,7 +229,35 @@ def test_warm_wait_reports_new_messages_and_idle(tmp_path):
     assert (state / "muse-swarm-warm.json").is_file()
 
 
-def test_missing_wake_command_warns_without_failing(tmp_path):
+def test_watch_records_a_recent_run(tmp_path):
+    env, _calls = _prepare(tmp_path)
+    _run(env)
+    marker = tmp_path / "state" / "muse-swarm-watch-heartbeat"
+    assert marker.is_file()
+    assert time.time() - marker.stat().st_mtime < 60
+
+
+def test_hook_restarts_before_alarm_and_stops_after_the_limit(tmp_path):
+    env, calls = _prepare(tmp_path)
+    marker = tmp_path / "started"
+    env["MUSE_DAEMON_START"] = f"touch {marker}"
+    env["MUSE_RESTART_MAX"] = "3"
+    env["MUSE_RESTART_WINDOW"] = "300"
+    (tmp_path / "var" / "daemon-heartbeat").unlink()
+    for _ in range(3):
+        marker.unlink(missing_ok=True)
+        calls.write_text("", encoding="utf-8")
+        trace = _run(env)
+        assert "muse_swarm_daemon_down" not in trace
+        assert marker.is_file()
+    marker.unlink()
+    calls.write_text("", encoding="utf-8")
+    trace = _run(env)
+    assert trace.strip() == "WAKE muse_swarm_daemon_down {}"
+    assert not marker.exists()
+
+
+def test_missing_wake_command_warns_without_failing(tmp_path, monkeypatch):
     class Session:
         def get(self, url, timeout=10):
             class Response:
@@ -236,6 +265,7 @@ def test_missing_wake_command_warns_without_failing(tmp_path):
 
             return Response()
 
+    monkeypatch.setenv("MUSE_HOOK_STATE_DIR", str(tmp_path / "hooks"))
     settings = Settings(
         client_id="client",
         tenant_id="tenant",
@@ -245,9 +275,27 @@ def test_missing_wake_command_warns_without_failing(tmp_path):
     )
     result = run_checks(settings, session=Session())
     assert result.failures == []
-    assert any(line.startswith("[警告]") and "wake_command" in line for line in result.lines)
+    warning = next(line for line in result.lines if line.startswith("[警告]"))
+    assert "wake_command" in warning
+    assert "MUSE_WAKE_COMMAND" in warning
+    assert "muse-swarm-watch.sh" in warning
+
+    marker = tmp_path / "hooks" / "muse-swarm-watch-heartbeat"
+    marker.parent.mkdir()
+    marker.touch()
+    fresh = run_checks(settings, session=Session())
+    assert fresh.failures == []
+    assert any("hook 最近运行过" in line for line in fresh.lines)
+    assert not any(line.startswith("[警告]") for line in fresh.lines)
+
+    stale_at = time.time() - 120
+    os.utime(marker, (stale_at, stale_at))
+    stale = run_checks(settings, session=Session())
+    assert any(line.startswith("[警告]") and "wake_command" in line and "hook" in line for line in stale.lines)
+
     settings.wake_command = "true"
     again = run_checks(settings, session=Session())
     assert again.failures == []
     assert any("已配置 wake_command" in line for line in again.lines)
-    assert not any(line.startswith("[警告]") and "wake_command" in line for line in again.lines)
+    assert not any("true" in line for line in again.lines)
+    assert not any(line.startswith("[警告]") for line in again.lines)

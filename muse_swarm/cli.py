@@ -56,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if result.failures else 0
     if args.command == "channels":
         return _channels_command(args)
-    if args.command in {"inbox", "roster", "task", "send", "role"}:
+    if args.command in {"inbox", "roster", "task", "send", "role", "resync"}:
         return _work_command(args)
     try:
         if args.command == "login":
@@ -247,6 +247,10 @@ def _add_work_parsers(sub: argparse._SubParsersAction) -> None:
     send_parser.add_argument("--mention", action="append", default=[])
     send_parser.add_argument("--source", default="", help="新消息引用的来源线程 id")
 
+    resync = sub.add_parser("resync", help="按时间窗口回补频道消息和回复，已处理的不重复写入")
+    _add_channel_flags(resync)
+    resync.add_argument("--since", default="15m", help="向前回补多久，例如 30m、2h、90s")
+
     channels = sub.add_parser("channels", help="查看或修改频道列表")
     channel_sub = channels.add_subparsers(dest="channels_cmd", required=True)
     channel_sub.add_parser("list")
@@ -295,7 +299,7 @@ def _work_command(args: argparse.Namespace) -> int:
             raise OpsError("还不知道本机账号。请先 login 并 start，让守护进程记下自己的 id。")
         team_id, channel_id = resolve_channel(settings, args.team, args.channel)
         graph = None
-        needs_graph = args.command == "send" or (
+        needs_graph = args.command in {"send", "resync"} or (
             args.command == "task" and args.task_cmd != "show"
         ) or (args.command == "role" and args.role_cmd == "assign")
         if needs_graph:
@@ -317,6 +321,8 @@ def _work_command(args: argparse.Namespace) -> int:
                 return 0
         if args.command == "task":
             return _task_command(runtime, team_id, channel_id, args)
+        if args.command == "resync":
+            return _resync_command(runtime, _parse_since(args.since))
         if args.command == "send":
             people = _parse_mentions(args.mention)
             mode = "reply" if args.reply else "new"
@@ -348,6 +354,54 @@ def _print_roster(runtime: Runtime, team_id: str, channel_id: str) -> None:
         if intent:
             extra += f" 意向={intent}"
         print(f"{person.get('id')} {person.get('displayName')} role={person.get('role') or '-'}{extra}")
+
+
+def _parse_since(text: str) -> int:
+    raw = (text or "").strip().lower()
+    if not raw:
+        raise OpsError("请用 30m、2h 或 90s 表示回补窗口")
+    unit = 1
+    if raw.endswith("ms"):
+        raise OpsError("请用 30m、2h 或 90s 表示回补窗口")
+    if raw.endswith("h"):
+        unit = 3600
+        raw = raw[:-1]
+    elif raw.endswith("m"):
+        unit = 60
+        raw = raw[:-1]
+    elif raw.endswith("s"):
+        unit = 1
+        raw = raw[:-1]
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise OpsError("请用 30m、2h 或 90s 表示回补窗口") from exc
+    seconds = int(value * unit)
+    if seconds <= 0:
+        raise OpsError("请用 30m、2h 或 90s 表示回补窗口")
+    return seconds
+
+
+def _resync_command(runtime: Runtime, since_seconds: int) -> int:
+    channel_owners = {
+        (channel.team_id, channel.channel_id): set(channel.owners)
+        for channel in runtime.settings.channels
+        if channel.owners
+    }
+    handler = Handler(
+        graph=runtime.graph,
+        state=runtime.state,
+        self_id=runtime.self_id,
+        guard=runtime.settings.guard,
+        owners=set(runtime.settings.owners),
+        channel_owners=channel_owners,
+        wake_command=runtime.settings.wake_command,
+    )
+    count = Poller(runtime.settings, runtime.graph, handler, runtime.state).poll_once(
+        replay_seconds=since_seconds
+    )
+    print(f"已补读 {count} 条")
+    return 0
 
 
 def _inbox_command(runtime: Runtime, team_id: str, channel_id: str, ack: str) -> int:

@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import threading
+from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, Iterator
 
 from muse_swarm.guard import parse_dt
 from muse_swarm.logging_setup import get_logger
@@ -12,6 +18,7 @@ from muse_swarm.secure import secure_write_text
 
 PROCESSED_CAP = 5000
 logger = get_logger()
+_MISSING = object()
 
 
 def _now() -> datetime:
@@ -20,10 +27,13 @@ def _now() -> datetime:
 
 class StateStore:
     def __init__(self, path: Any, *, timeout_seconds: int = 7200) -> None:
-        self.path = path
+        self.path = Path(path)
         self.timeout_seconds = timeout_seconds
         self.data: dict[str, Any] = {}
         self._processed: set[str] = set()
+        self._base: dict[str, Any] | None = None
+        self._thread_lock = threading.Lock()
+        self._lock_path = self.path.with_name(self.path.name + ".lock")
         self.reload()
 
     def reload(self) -> None:
@@ -57,9 +67,7 @@ class StateStore:
             self.data["processed"] = []
         if not isinstance(self.data["tasks"], dict):
             self.data["tasks"] = {}
-        self._processed = {
-            item["id"] for item in self.data["processed"] if isinstance(item, dict) and item.get("id")
-        }
+        self._reindex()
         version = self.data.get("schema_version") or 1
         try:
             version = int(version)
@@ -69,15 +77,78 @@ class StateStore:
         # back. A brand-new store stays in memory at schema 2 until something
         # else saves it, so tests that expect no file yet still pass.
         if self.path.is_file() and had_content and version < 2:
+            self._base = deepcopy(self.data)
             self._migrate_v2()
         else:
             self.data["schema_version"] = 2
+            self._base = deepcopy(self.data)
 
     def save(self) -> None:
-        secure_write_text(
-            self.path,
-            json.dumps(self.data, ensure_ascii=False, indent=2),
-        )
+        """Re-read the latest file under a lock, merge this process's edits, then replace."""
+        with self._exclusive():
+            self._save_locked()
+
+    def _save_locked(self) -> None:
+        disk = self._read_disk()
+        if self._base is None or disk is None:
+            merged = self.data
+        else:
+            merged = _merge(self._base, self.data, _snapshot(disk))
+        secure_write_text(self.path, json.dumps(merged, ensure_ascii=False, indent=2))
+        # Keep the caller's nested objects when the disk had nothing new.
+        # Replacing the tree here would drop reply counts recorded after this
+        # save returns, because handlers still hold the thread dict.
+        if merged is not self.data and merged != self.data:
+            self.data = merged
+        self._reindex()
+        self._base = deepcopy(self.data)
+
+    def _read_disk(self) -> dict[str, Any] | None:
+        if not self.path.is_file():
+            return None
+        try:
+            raw = self.path.read_text(encoding="utf-8")
+        except OSError as exc:
+            logger.error("无法读取状态文件 %s：%s", self.path, exc)
+            return None
+        if not raw.strip():
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            logger.error("合并时状态文件无法解析，改写本进程内存：%s", exc)
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        return parsed
+
+    def _reindex(self) -> None:
+        processed = self.data.get("processed")
+        if not isinstance(processed, list):
+            self.data["processed"] = []
+            processed = self.data["processed"]
+        self._processed = {
+            item["id"] for item in processed if isinstance(item, dict) and item.get("id")
+        }
+
+    @contextmanager
+    def _exclusive(self) -> Iterator[None]:
+        self._thread_lock.acquire()
+        fd: int | None = None
+        try:
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.chmod(self._lock_path, 0o600)
+            except OSError:
+                pass
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            if fd is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+            self._thread_lock.release()
 
     def _migrate_v2(self) -> None:
         logger.info("状态 schema 迁移到 2，保留原有角色、线程和游标")
@@ -102,8 +173,15 @@ class StateStore:
             logger.error("无法备份损坏的状态文件：%s", exc)
 
     def ensure_ignore_before(self, now: datetime, skew_seconds: int) -> None:
-        if not self.data.get("ignore_before"):
-            start = now - timedelta(seconds=max(0, skew_seconds))
+        """Keep the floor at least ``skew_seconds`` behind ``now``.
+
+        A missing floor, or one that sits later than that (a restart that
+        would otherwise start from "now"), is pulled backward. An older floor
+        is left where it is.
+        """
+        start = now - timedelta(seconds=max(0, skew_seconds))
+        current = parse_dt(self.data.get("ignore_before"))
+        if current is None or current > start:
             self.data["ignore_before"] = start.isoformat()
             self.save()
 
@@ -398,3 +476,116 @@ class StateStore:
         if limit is not None:
             found = found[: max(0, limit)]
         return [root_id for _last, root_id in found]
+
+
+def _snapshot(data: dict[str, Any]) -> dict[str, Any]:
+    """Fill keys a writer always keeps, without treating that as a user edit."""
+    copied = deepcopy(data)
+    copied.setdefault("schema_version", 1)
+    copied.setdefault("processed", [])
+    copied.setdefault("channels", {})
+    copied.setdefault("threads", {})
+    copied.setdefault("cursors", {})
+    copied.setdefault("tasks", {})
+    if not isinstance(copied.get("processed"), list):
+        copied["processed"] = []
+    if not isinstance(copied.get("tasks"), dict):
+        copied["tasks"] = {}
+    return copied
+
+
+def _merge(base: Any, mine: Any, theirs: Any) -> Any:
+    """Three-way merge. Unchanged keys keep the on-disk value; our edits win ties."""
+    if isinstance(mine, dict) and isinstance(theirs, dict) and isinstance(base, dict):
+        return _merge_dict(base, mine, theirs)
+    if isinstance(mine, list) and isinstance(theirs, list):
+        base_list = base if isinstance(base, list) else []
+        if mine == base_list:
+            return deepcopy(theirs)
+        if theirs == base_list:
+            return deepcopy(mine)
+        return _merge_list(base_list, mine, theirs)
+    if mine != base:
+        return deepcopy(mine)
+    return deepcopy(theirs)
+
+
+def _merge_dict(base: dict, mine: dict, theirs: dict) -> dict:
+    out: dict[str, Any] = {}
+    for key in set(base) | set(mine) | set(theirs):
+        b = base[key] if key in base else _MISSING
+        m = mine[key] if key in mine else _MISSING
+        t = theirs[key] if key in theirs else _MISSING
+        if m == b:
+            if t is not _MISSING:
+                out[key] = deepcopy(t)
+            continue
+        if t == b:
+            if m is not _MISSING:
+                out[key] = deepcopy(m)
+            continue
+        merged = _merge_both(b, m, t)
+        if merged is not _MISSING:
+            out[key] = merged
+    return out
+
+
+def _merge_both(base: Any, mine: Any, theirs: Any) -> Any:
+    if mine is _MISSING:
+        return deepcopy(theirs) if theirs is not _MISSING else _MISSING
+    if theirs is _MISSING:
+        return deepcopy(mine)
+    if isinstance(mine, dict) and isinstance(theirs, dict):
+        base_dict = base if isinstance(base, dict) else {}
+        return _merge_dict(base_dict, mine, theirs)
+    if isinstance(mine, list) and isinstance(theirs, list):
+        base_list = base if isinstance(base, list) else []
+        return _merge_list(base_list, mine, theirs)
+    return deepcopy(mine)
+
+
+def _merge_list(base: list, mine: list, theirs: list) -> list:
+    if not _id_list(base) or not _id_list(mine) or not _id_list(theirs):
+        return deepcopy(mine)
+    base_by = _by_id(base)
+    mine_by = _by_id(mine)
+    theirs_by = _by_id(theirs)
+    order: list[str] = []
+    for item in list(theirs) + list(mine):
+        item_id = str(item.get("id") or "") if isinstance(item, dict) else ""
+        if item_id and item_id not in order:
+            order.append(item_id)
+    merged: list[Any] = []
+    for item_id in order:
+        b = base_by.get(item_id, _MISSING)
+        m = mine_by.get(item_id, _MISSING)
+        t = theirs_by.get(item_id, _MISSING)
+        if m == b:
+            chosen = t
+        elif t == b:
+            chosen = m
+        elif m is _MISSING:
+            chosen = t
+        elif t is _MISSING:
+            chosen = m
+        elif isinstance(m, dict) and isinstance(t, dict):
+            chosen = _merge_dict(b if isinstance(b, dict) else {}, m, t)
+        else:
+            chosen = m
+        if chosen is not _MISSING:
+            merged.append(deepcopy(chosen))
+    return merged
+
+
+def _id_list(items: list) -> bool:
+    if not items:
+        return True
+    return all(isinstance(item, dict) and item.get("id") for item in items)
+
+
+def _by_id(items: list) -> dict[str, Any]:
+    found: dict[str, Any] = {}
+    for item in items:
+        if isinstance(item, dict) and item.get("id"):
+            found[str(item["id"])] = item
+    return found
