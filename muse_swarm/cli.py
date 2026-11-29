@@ -1,4 +1,4 @@
-"""Command line: check, login, teams, run."""
+"""Command line for one Muse VM."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from muse_swarm.selfcheck import run_checks
 from muse_swarm.state import StateStore
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="muse-swarm", description="单台 Muse VM 的 Teams 频道协同底座")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("check", help="检查 Python、依赖、目录和网络")
@@ -42,6 +42,11 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("teams", help="列出已加入的团队和频道编号")
     sub.add_parser("run", help="启动轮询守护进程")
     _add_work_parsers(sub)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
     args = parser.parse_args(argv)
 
     if args.command == "check":
@@ -51,7 +56,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if result.failures else 0
     if args.command == "channels":
         return _channels_command(args)
-    if args.command in {"inbox", "roster", "task", "send"}:
+    if args.command in {"inbox", "roster", "task", "send", "role"}:
         return _work_command(args)
     try:
         if args.command == "login":
