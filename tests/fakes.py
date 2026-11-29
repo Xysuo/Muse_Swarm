@@ -43,6 +43,7 @@ class FakeGraph:
     def __init__(self, members: list[dict[str, Any]] | None = None) -> None:
         self.members = members or []
         self.sent: list[dict[str, Any]] = []
+        self.posts: list[dict[str, Any]] = []
         self.messages: list[dict[str, Any]] = []
         self.replies: dict[str, list[dict[str, Any]]] = {}
 
@@ -73,3 +74,20 @@ class FakeGraph:
             }
         )
         return {"id": f"sent-{len(self.sent)}"}
+
+    def send_message(
+        self,
+        team_id: str,
+        channel_id: str,
+        html: str,
+        mentions: list[dict[str, Any]] | None = None,
+    ) -> dict[str, str]:
+        self.posts.append(
+            {
+                "team_id": team_id,
+                "channel_id": channel_id,
+                "html": html,
+                "mentions": mentions or [],
+            }
+        )
+        return {"id": f"post-{len(self.posts)}"}

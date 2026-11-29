@@ -22,6 +22,11 @@ usage() {
     status      查看是否在运行
     foreground  前台运行，日志直接打在终端
     check       再跑一遍本地自检
+    inbox       查看本机待处理事件，--ack ID 确认已处理
+    roster      查看本频道的 role 名册
+    task        拆分、派发、回报、拒绝、审核、交付、关闭
+    send        --reply 根消息 或 --new，可 --mention id:名字
+    channels    list / add / remove 频道
 EOF
 }
 
@@ -59,6 +64,10 @@ case "$cmd" in
   check)
     need_venv
     exec "$PY" -u -m muse_swarm check
+    ;;
+  inbox|roster|task|send|channels)
+    need_venv
+    exec "$PY" -u -m muse_swarm "$@"
     ;;
   foreground|run)
     need_venv

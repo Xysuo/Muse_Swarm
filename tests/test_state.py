@@ -52,6 +52,34 @@ def test_recent_threads_are_capped_newest_first(tmp_path):
     assert store.recent_thread_ids("team", "channel", NOW, 24, limit=10) == [f"r{index}" for index in range(10)]
 
 
+def test_fresh_store_stays_in_memory_until_save(tmp_path):
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    assert path.exists() is False
+    assert store.data["schema_version"] == 2
+    assert store.data["tasks"] == {}
+
+
+def test_schema_v1_keeps_roles_threads_and_cursors(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(
+        '{"schema_version":1,"channels":{"t":{"c":{"role":"leader","members":[{"id":"a"}]}}},'
+        '"threads":{"t":{"c":{"root":{"reply_count":3}}}},'
+        '"cursors":{"t":{"c":{"replies":"2026-11-28T00:00:00+00:00"}}},'
+        '"processed":[{"id":"m1"}]}',
+        encoding="utf-8",
+    )
+    store = StateStore(path)
+    assert store.data["schema_version"] == 2
+    assert store.role_of("t", "c") == "leader"
+    assert store.member_ids("t", "c") == {"a"}
+    assert store.thread("t", "c", "root", NOW)["reply_count"] == 3
+    assert store.is_processed("m1") is True
+    assert store.data["tasks"] == {}
+    assert store.channel("t", "c")["roster"] == []
+    assert store.reply_cursor("t", "c") is not None
+
+
 def test_corrupt_state_is_backed_up(tmp_path, caplog):
     path = tmp_path / "state.json"
     path.write_text("{", encoding="utf-8")

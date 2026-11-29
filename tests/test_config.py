@@ -81,3 +81,31 @@ def test_owners_and_page_size_are_clamped(tmp_path, monkeypatch):
     assert load_settings(path).owners == ("owner-1", "owner-2")
     path.write_text(json.dumps({"message_page_size": 80}), encoding="utf-8")
     assert load_settings(path).message_page_size == 50
+
+
+def test_per_channel_owners_wake_and_timeouts(tmp_path, monkeypatch):
+    path = tmp_path / "config.json"
+    path.write_text(
+        json.dumps(
+            {
+                "client_id": "c",
+                "tenant_id": "t",
+                "wake_command": "true",
+                "channels": [
+                    {"team_id": "t1", "channel_id": "c1", "owners": ["owner-a"]},
+                    {"team_id": "t2", "channel_id": "c2"},
+                ],
+                "guard": {"subtask_timeout_seconds": 30, "task_timeout_seconds": 60},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MUSE_TEAM_ID", raising=False)
+    monkeypatch.delenv("MUSE_CHANNEL_ID", raising=False)
+    monkeypatch.delenv("MUSE_WAKE_COMMAND", raising=False)
+    settings = load_settings(path)
+    assert settings.channels[0].owners == ("owner-a",)
+    assert settings.channels[1].owners == ()
+    assert settings.wake_command == "true"
+    assert settings.guard.subtask_timeout_seconds == 30
+    assert settings.guard.task_timeout_seconds == 60

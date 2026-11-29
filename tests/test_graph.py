@@ -190,6 +190,15 @@ def test_next_link_must_stay_on_graph():
     assert len(session.calls) == 2
 
 
+def test_send_message_posts_a_channel_root():
+    graph, session = client([FakeResponse(200, {"id": "root"})], [], [])
+    graph.send_message("team", "channel", "<p>hi</p>")
+    method, url, _headers = session.calls[0]
+    assert method == "POST"
+    assert url.endswith("/teams/team/channels/channel/messages")
+    assert url.endswith("/replies") is False
+
+
 def test_list_members_uses_channel_endpoint():
     graph, session = client([FakeResponse(200, {"value": []})], [], [])
     assert graph.list_members("team", "channel") == []

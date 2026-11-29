@@ -6,10 +6,26 @@ import argparse
 import sys
 
 from muse_swarm.auth import Authenticator, LoginError, NeedsLogin
-from muse_swarm.config import load_settings
+from muse_swarm.config import add_channel, load_settings, remove_channel
 from muse_swarm.graph import GraphClient
 from muse_swarm.handler import Handler
 from muse_swarm.instance import InstanceLock
+from muse_swarm.ops import (
+    OpsError,
+    Runtime,
+    format_roster,
+    parse_sub_spec,
+    resolve_channel,
+    send,
+    task_assign,
+    task_close,
+    task_deliver,
+    task_refuse,
+    task_report,
+    task_review,
+    task_show,
+    task_split,
+)
 from muse_swarm.logging_setup import configure_logging, get_logger
 from muse_swarm.poller import Poller
 from muse_swarm.secure import prepare_runtime_dirs
@@ -24,6 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("login", help="设备码登录并调用 Graph /me 验活")
     sub.add_parser("teams", help="列出已加入的团队和频道编号")
     sub.add_parser("run", help="启动轮询守护进程")
+    _add_work_parsers(sub)
     args = parser.parse_args(argv)
 
     if args.command == "check":
@@ -31,6 +48,10 @@ def main(argv: list[str] | None = None) -> int:
         for line in result.lines:
             print(line)
         return 1 if result.failures else 0
+    if args.command == "channels":
+        return _channels_command(args)
+    if args.command in {"inbox", "roster", "task", "send"}:
+        return _work_command(args)
     try:
         if args.command == "login":
             return login()
@@ -122,12 +143,19 @@ def run_daemon() -> int:
     )
     graph = _graph(settings, authenticator)
     state = StateStore(settings.state_path, timeout_seconds=settings.guard.thread_timeout_seconds)
+    channel_owners = {
+        (channel.team_id, channel.channel_id): set(channel.owners)
+        for channel in settings.channels
+        if channel.owners
+    }
     handler = Handler(
         graph=graph,
         state=state,
         self_id="",
         guard=settings.guard,
         owners=set(settings.owners),
+        channel_owners=channel_owners,
+        wake_command=settings.wake_command,
     )
     poller = Poller(settings, graph, handler, state)
     try:
@@ -142,6 +170,230 @@ def _graph(settings, authenticator: Authenticator) -> GraphClient:
         return authenticator.access_token(force_refresh=force_refresh)
 
     return GraphClient(settings.graph_base, provider)
+
+
+def _add_channel_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--team", default="")
+    parser.add_argument("--channel", default="")
+
+
+def _add_work_parsers(sub: argparse._SubParsersAction) -> None:
+    inbox = sub.add_parser("inbox", help="列出或确认收件箱事件")
+    _add_channel_flags(inbox)
+    inbox.add_argument("--ack", default="")
+
+    roster = sub.add_parser("roster", help="查看本频道 role 名册")
+    _add_channel_flags(roster)
+
+    task = sub.add_parser("task", help="拆分、派发、回报、交付或关闭任务")
+    task_sub = task.add_subparsers(dest="task_cmd", required=True)
+    show = task_sub.add_parser("show")
+    _add_channel_flags(show)
+    show.add_argument("task_id", nargs="?", default="")
+    split = task_sub.add_parser("split")
+    _add_channel_flags(split)
+    split.add_argument("task_id")
+    split.add_argument("--sub", action="append", default=[])
+    assign = task_sub.add_parser("assign")
+    _add_channel_flags(assign)
+    assign.add_argument("task_id")
+    assign.add_argument("sub_id")
+    assign.add_argument("--to", required=True)
+    report = task_sub.add_parser("report")
+    _add_channel_flags(report)
+    report.add_argument("task_id")
+    report.add_argument("sub_id")
+    report.add_argument("--text", required=True)
+    refuse = task_sub.add_parser("refuse")
+    _add_channel_flags(refuse)
+    refuse.add_argument("task_id")
+    refuse.add_argument("sub_id")
+    refuse.add_argument("--reason", required=True)
+    review = task_sub.add_parser("review")
+    _add_channel_flags(review)
+    review.add_argument("task_id")
+    review.add_argument("sub_id")
+    review.add_argument("--text", required=True)
+    deliver = task_sub.add_parser("deliver")
+    _add_channel_flags(deliver)
+    deliver.add_argument("task_id")
+    deliver.add_argument("--text", required=True)
+    close = task_sub.add_parser("close")
+    _add_channel_flags(close)
+    close.add_argument("task_id")
+
+    send_parser = sub.add_parser("send", help="按 Muse 写好的正文发送回复或新消息")
+    _add_channel_flags(send_parser)
+    mode = send_parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--reply", default="", help="回复所在线程的根消息 id")
+    mode.add_argument("--new", action="store_true", help="发一条新的频道消息")
+    send_parser.add_argument("--text", required=True)
+    send_parser.add_argument("--mention", action="append", default=[])
+    send_parser.add_argument("--source", default="", help="新消息引用的来源线程 id")
+
+    channels = sub.add_parser("channels", help="查看或修改频道列表")
+    channel_sub = channels.add_subparsers(dest="channels_cmd", required=True)
+    channel_sub.add_parser("list")
+    add = channel_sub.add_parser("add")
+    add.add_argument("team_id")
+    add.add_argument("channel_id")
+    add.add_argument("--owner", action="append", default=[])
+    remove = channel_sub.add_parser("remove")
+    remove.add_argument("team_id")
+    remove.add_argument("channel_id")
+
+
+def _channels_command(args: argparse.Namespace) -> int:
+    settings = load_settings()
+    path = settings.config_path
+    if path is None:
+        print("还没有配置文件路径。", file=sys.stderr)
+        return 1
+    if args.channels_cmd == "list":
+        if not settings.channels:
+            print("没有配置频道。")
+            return 0
+        for channel in settings.channels:
+            owners = ",".join(channel.owners) if channel.owners else "-"
+            print(f"team_id={channel.team_id} channel_id={channel.channel_id} owners={owners}")
+        return 0
+    if args.channels_cmd == "add":
+        owners = tuple(item.strip() for item in args.owner if item.strip())
+        add_channel(path, args.team_id, args.channel_id, owners)
+        print(f"已添加 team_id={args.team_id} channel_id={args.channel_id}")
+        return 0
+    if args.channels_cmd == "remove":
+        removed = remove_channel(path, args.team_id, args.channel_id)
+        print("已移除" if removed else "没有这一个频道")
+        return 0 if removed else 1
+    return 2
+
+
+def _work_command(args: argparse.Namespace) -> int:
+    try:
+        settings = load_settings()
+        prepare_runtime_dirs(settings.data_dir)
+        state = StateStore(settings.state_path, timeout_seconds=settings.guard.thread_timeout_seconds)
+        self_id = str(state.data.get("self_id") or "")
+        if not self_id:
+            raise OpsError("还不知道本机账号。请先 login 并 start，让守护进程记下自己的 id。")
+        team_id, channel_id = resolve_channel(settings, args.team, args.channel)
+        graph = None
+        if args.command in {"task", "send"} and not (args.command == "task" and args.task_cmd == "show"):
+            settings.require_app()
+            graph = _graph(settings, Authenticator(settings))
+        runtime = Runtime(settings, state, graph, self_id)
+        if args.command == "inbox":
+            return _inbox_command(runtime, team_id, channel_id, args.ack)
+        if args.command == "roster":
+            for person in format_roster(runtime, team_id, channel_id):
+                specialty = person.get("specialty") or ""
+                extra = f" 专长：{specialty}" if specialty else ""
+                print(f"{person.get('id')} {person.get('displayName')} role={person.get('role')}{extra}")
+            return 0
+        if args.command == "task":
+            return _task_command(runtime, team_id, channel_id, args)
+        if args.command == "send":
+            people = _parse_mentions(args.mention)
+            mode = "reply" if args.reply else "new"
+            send(
+                runtime,
+                team_id,
+                channel_id,
+                args.text,
+                people,
+                mode,
+                root_id=args.reply or "",
+                source=args.source,
+            )
+            return 0
+    except OpsError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except LoginError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    return 2
+
+
+def _inbox_command(runtime: Runtime, team_id: str, channel_id: str, ack: str) -> int:
+    inbox = runtime.inbox()
+    if ack:
+        if not inbox.ack(ack):
+            raise OpsError("没有这个收件箱事件")
+        print(f"已确认 {ack}")
+        return 0
+    events = inbox.list_events(team_id=team_id, channel_id=channel_id)
+    if not events:
+        print("收件箱是空的。")
+        return 0
+    for event in events:
+        print(
+            f"{event.get('id')} {event.get('kind')} "
+            f"team={event.get('team_id')} channel={event.get('channel_id')} "
+            f"task={event.get('task_id')} {event.get('text') or ''}"
+        )
+    return 0
+
+
+def _task_command(runtime: Runtime, team_id: str, channel_id: str, args: argparse.Namespace) -> int:
+    if args.task_cmd == "show":
+        tasks = task_show(runtime, team_id, channel_id, args.task_id)
+        if not tasks:
+            print("没有任务。")
+            return 0
+        for task in tasks:
+            print(f"任务 {task.get('id')} 状态 {task.get('status')} 下单人 {task.get('requester_id') or '-'}")
+            for sub in task.get("subtasks") or []:
+                deps = ",".join(sub.get("depends_on") or []) or "-"
+                print(
+                    f"- {sub.get('id')} {sub.get('title')} role={sub.get('role')} "
+                    f"status={sub.get('status')} assignee={sub.get('assignee_id') or '-'} 依赖={deps}"
+                )
+        return 0
+    if args.task_cmd == "split":
+        task_split(runtime, team_id, channel_id, args.task_id, [parse_sub_spec(item) for item in args.sub])
+        print(f"已记录任务 {args.task_id} 的子任务")
+        return 0
+    if args.task_cmd == "assign":
+        task_assign(runtime, team_id, channel_id, args.task_id, args.sub_id, args.to)
+        print(f"已派发 {args.task_id} {args.sub_id}")
+        return 0
+    if args.task_cmd == "report":
+        task_report(runtime, team_id, channel_id, args.task_id, args.sub_id, args.text)
+        print("已回报组长")
+        return 0
+    if args.task_cmd == "refuse":
+        task_refuse(runtime, team_id, channel_id, args.task_id, args.sub_id, args.reason)
+        print("已拒绝并告知组长")
+        return 0
+    if args.task_cmd == "review":
+        task_review(runtime, team_id, channel_id, args.task_id, args.sub_id, args.text)
+        print("已向组长提交审核")
+        return 0
+    if args.task_cmd == "deliver":
+        task_deliver(runtime, team_id, channel_id, args.task_id, args.text)
+        print("已向人类交付")
+        return 0
+    if args.task_cmd == "close":
+        task_close(runtime, team_id, channel_id, args.task_id)
+        print(f"已关闭任务 {args.task_id}")
+        return 0
+    return 2
+
+
+def _parse_mentions(values: list[str]) -> list[dict[str, str]]:
+    people = []
+    for raw in values:
+        if ":" in raw:
+            user_id, name = raw.split(":", 1)
+        else:
+            user_id, name = raw, raw
+        user_id = user_id.strip()
+        if not user_id:
+            continue
+        people.append({"id": user_id, "displayName": name.strip() or user_id, "userIdentityType": "aadUser"})
+    return people
 
 
 if __name__ == "__main__":

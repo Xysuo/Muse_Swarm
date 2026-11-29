@@ -15,8 +15,11 @@ from muse_swarm.commands import (
 from muse_swarm.config import GuardSettings
 from muse_swarm.graph import ClientError, GraphAuthError, RateLimitError, ServerError, TransientError
 from muse_swarm.guard import can_reopen, evaluate, lock_thread, record_notice, record_reply, reopen
+from muse_swarm.inbox import Inbox, inbox_dir_for
 from muse_swarm.logging_setup import get_logger
-from muse_swarm.mentions import build_mention_message, mentions_user, sender_of
+from muse_swarm.mentions import build_mention_message, html_to_text, mentions_user, sender_of
+from muse_swarm.protocol import parse_footer, strip_footer
+from muse_swarm.roster import parse_role_claim
 from muse_swarm.state import StateStore
 
 logger = get_logger()
@@ -35,6 +38,8 @@ class Handler:
         guard: GuardSettings | None = None,
         parser: KeywordCommandParser | None = None,
         owners: set[str] | None = None,
+        channel_owners: dict[tuple[str, str], set[str]] | None = None,
+        wake_command: str = "",
     ) -> None:
         self.graph = graph
         self.state = state
@@ -42,6 +47,8 @@ class Handler:
         self.guard = guard or GuardSettings()
         self.parser = parser or KeywordCommandParser()
         self.owners = owners or set()
+        self.channel_owners = channel_owners or {}
+        self.wake_command = wake_command
 
     def handle(
         self,
@@ -106,12 +113,35 @@ class Handler:
         mentions = message.get("mentions") or []
         intent = self.parser.intent_for(text, self.self_id, mentions)
         mentioned = mentions_user(message, self.self_id)
+        claim = parse_role_claim(text)
         logger.info(
             "处理消息 id=%s intent=%s mentioned=%s",
             message.get("id"),
             intent.kind,
             mentioned,
         )
+
+        observed_claim = False
+        if claim is not None and claim.kind == "self":
+            self.state.upsert_roster(
+                team_id,
+                channel_id,
+                sender["id"],
+                sender["displayName"],
+                claim.role,
+                claim.specialty,
+            )
+            self._enqueue(
+                kind="claim",
+                message=message,
+                team_id=team_id,
+                channel_id=channel_id,
+                root_id=root_id,
+                sender=sender,
+                text=text,
+                task_id=root_id,
+            )
+            observed_claim = True
 
         if intent.kind == ANNOUNCE_MEMBER and self.state.role_of(team_id, channel_id) == "leader":
             status = self.state.member_status(team_id, channel_id, sender["id"])
@@ -130,15 +160,17 @@ class Handler:
             return "recorded_member"
 
         if not mentioned:
-            return "ignored_not_mentioned"
+            return "observed_claim" if observed_claim else "ignored_not_mentioned"
 
         thread = self.state.thread(team_id, channel_id, root_id, now)
-        if can_reopen(thread, sender["id"], now, self.guard):
+        if not self._root_task_closed(team_id, channel_id, root_id) and can_reopen(
+            thread, sender["id"], now, self.guard
+        ):
             logger.info("下单人再次 @，重新打开线程 %s", root_id)
             reopen(thread, now)
 
         if intent.kind == ASSIGN_LEADER:
-            if not self._leader_allowed(sender):
+            if not self._leader_allowed(sender, team_id, channel_id):
                 logger.warning(
                     "拒绝非授权用户指派组长 id=%s identity=%s",
                     sender["id"],
@@ -149,6 +181,54 @@ class Handler:
             return self._claim_leader(team_id, channel_id, root_id, thread, sender, now)
         if intent.kind == ASSIGN_MEMBER:
             return self._claim_member(team_id, channel_id, root_id, thread, sender, now)
+        if claim is not None and claim.kind == "order":
+            return self._claim_ordered_role(
+                team_id, channel_id, root_id, thread, sender, now, claim.role, claim.specialty
+            )
+
+        footer = parse_footer(text)
+        footer_kind = footer.get("kind") or ""
+        if footer_kind in {"report", "refuse", "review"}:
+            applied = self._apply_member_update(team_id, channel_id, footer, text, sender)
+            self._enqueue(
+                kind=footer_kind if applied else "mention",
+                message=message,
+                team_id=team_id,
+                channel_id=channel_id,
+                root_id=root_id,
+                sender=sender,
+                text=text,
+                task_id=footer.get("task") or root_id,
+            )
+            if applied:
+                return f"recorded_{footer_kind}"
+        if footer_kind == "assign":
+            accepted = self._mirror_assignment(team_id, channel_id, root_id, footer)
+            self._enqueue(
+                kind="assignment" if accepted else "wrong_role",
+                message=message,
+                team_id=team_id,
+                channel_id=channel_id,
+                root_id=root_id,
+                sender=sender,
+                text=text,
+                task_id=footer.get("task") or root_id,
+            )
+            return "queued_assignment" if accepted else "rejected_wrong_role"
+
+        if not message.get("replyToId") and not thread.get("requester_id"):
+            self._remember_requester(thread, sender)
+        kind = "peer" if any(word in html_to_text(text) for word in ("协助", "接口", "上游")) else "mention"
+        self._enqueue(
+            kind=kind,
+            message=message,
+            team_id=team_id,
+            channel_id=channel_id,
+            root_id=root_id,
+            sender=sender,
+            text=text,
+            task_id=root_id,
+        )
         return "ignored_no_intent"
 
     def _claim_leader(
@@ -169,6 +249,7 @@ class Handler:
             requester_name=sender["displayName"],
             now=now,
         )
+        self._note_self_role(team_id, channel_id, "leader")
         self._remember_requester(thread, sender)
         self.state.save()
         try:
@@ -237,6 +318,7 @@ class Handler:
             return "kept_leader"
         already = self.state.role_of(team_id, channel_id) == "member"
         self.state.set_role(team_id, channel_id, "member", now=now)
+        self._note_self_role(team_id, channel_id, "member")
         channel = self.state.channel(team_id, channel_id)
         channel["invited_by"] = sender["id"]
         if not thread.get("requester_id"):
@@ -311,12 +393,173 @@ class Handler:
         self.state.save()
         logger.info("线程 %s 已发送一次上限说明：%s", root_id, reason)
 
-    def _leader_allowed(self, sender: dict[str, str]) -> bool:
+    def _leader_allowed(
+        self,
+        sender: dict[str, str],
+        team_id: str | None = None,
+        channel_id: str | None = None,
+    ) -> bool:
         identity = sender.get("userIdentityType") or ""
         if identity and identity not in _HUMAN_IDENTITIES:
             return False
-        if self.owners and sender["id"] not in self.owners:
+        owners = self.owners
+        if team_id and channel_id:
+            specific = self.channel_owners.get((team_id, channel_id))
+            if specific:
+                owners = specific
+        if owners and sender["id"] not in owners:
             return False
+        return True
+
+    def _claim_ordered_role(
+        self,
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        thread: dict[str, Any],
+        sender: dict[str, str],
+        now: datetime,
+        role: str,
+        specialty: str,
+    ) -> str:
+        if role == "leader":
+            if not self._leader_allowed(sender, team_id, channel_id):
+                return "ignored_not_owner"
+            self._remember_requester(thread, sender)
+            self._note_self_role(team_id, channel_id, "leader", specialty)
+            return self._claim_leader(team_id, channel_id, root_id, thread, sender, now)
+        if role == "member":
+            return self._claim_member(team_id, channel_id, root_id, thread, sender, now)
+        self.state.set_role(team_id, channel_id, role, now=now)
+        self._note_self_role(team_id, channel_id, role, specialty)
+        self.state.save()
+        ack = f"我已认领本频道 {role}。"
+        if specialty:
+            ack += f"专长：{specialty}"
+        html, mentions = build_mention_message(ack, [])
+        self._reply(team_id, channel_id, root_id, thread, sender["id"], now, html, mentions)
+        return "claimed_role"
+
+    def _note_self_role(self, team_id: str, channel_id: str, role: str, specialty: str = "") -> None:
+        name = str(self.state.data.get("self_name") or self.self_id)
+        self.state.upsert_roster(team_id, channel_id, self.self_id, name, role, specialty)
+
+    def _root_task_closed(self, team_id: str, channel_id: str, root_id: str) -> bool:
+        task = self.state.task_on_root(team_id, channel_id, root_id)
+        return bool(task and task.get("status") == "closed")
+
+    def _enqueue(
+        self,
+        *,
+        kind: str,
+        message: dict[str, Any],
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        sender: dict[str, str],
+        text: str,
+        task_id: str,
+    ) -> None:
+        message_id = str(message.get("id") or "")
+        if not message_id:
+            return
+        Inbox(inbox_dir_for(self.state.path), self.wake_command).write(
+            {
+                "id": message_id,
+                "kind": kind,
+                "team_id": team_id,
+                "channel_id": channel_id,
+                "task_id": task_id,
+                "thread_id": root_id,
+                "message_id": message_id,
+                "sender_id": sender.get("id") or "",
+                "sender_name": sender.get("displayName") or "",
+                "text": html_to_text(text)[:500],
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        )
+
+    def _apply_member_update(
+        self,
+        team_id: str,
+        channel_id: str,
+        footer: dict[str, str],
+        text: str,
+        sender: dict[str, str],
+    ) -> bool:
+        if self.state.role_of(team_id, channel_id) != "leader":
+            return False
+        task = self.state.get_task(team_id, channel_id, footer.get("task") or "")
+        if task is None or task.get("status") == "closed":
+            return False
+        kind = footer.get("kind") or ""
+        for sub in task.get("subtasks") or []:
+            if sub.get("id") != footer.get("sub"):
+                continue
+            plain = strip_footer(text)
+            if kind == "report":
+                if sub.get("assignee_id") and sender["id"] != sub.get("assignee_id"):
+                    return False
+                sub["status"] = "done"
+                sub["report"] = plain
+            elif kind == "refuse":
+                if sub.get("assignee_id") and sender["id"] != sub.get("assignee_id"):
+                    return False
+                sub["status"] = "refused"
+                sub["refuse_reason"] = plain
+            elif kind == "review":
+                roster_role = ""
+                for person in self.state.roster_of(team_id, channel_id):
+                    if person.get("id") == sender["id"]:
+                        roster_role = str(person.get("role") or "")
+                if roster_role not in {"reviewer", "supervisor"}:
+                    return False
+                sub.setdefault("reviews", []).append({"from": sender["id"], "text": plain})
+            else:
+                return False
+            self.state.put_task(team_id, channel_id, task)
+            return True
+        return False
+
+    def _mirror_assignment(
+        self,
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        footer: dict[str, str],
+    ) -> bool:
+        required = footer.get("role") or ""
+        own = self.state.role_of(team_id, channel_id)
+        if not required or own != required:
+            logger.info("拒绝不属于本机 role=%s 的派发，需要 %s", own or "", required)
+            return False
+        task_id = footer.get("task") or root_id
+        sub_id = footer.get("sub") or ""
+        task = self.state.get_task(team_id, channel_id, task_id) or {
+            "id": task_id,
+            "root_id": root_id,
+            "leader_id": footer.get("leader") or "",
+            "requester_id": "",
+            "requester_name": "",
+            "status": "open",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "subtasks": [],
+        }
+        task["leader_id"] = footer.get("leader") or task.get("leader_id") or ""
+        task["root_id"] = root_id
+        task["status"] = "open"
+        found = None
+        for sub in task.setdefault("subtasks", []):
+            if sub.get("id") == sub_id:
+                found = sub
+                break
+        if found is None:
+            found = {"id": sub_id, "title": "", "depends_on": [], "reviews": []}
+            task["subtasks"].append(found)
+        found["role"] = required
+        found["status"] = "assigned"
+        found["assignee_id"] = self.self_id
+        self.state.put_task(team_id, channel_id, task)
         return True
 
     @staticmethod
