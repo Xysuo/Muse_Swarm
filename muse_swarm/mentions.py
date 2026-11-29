@@ -182,3 +182,45 @@ def normalize_member(raw: dict[str, Any]) -> dict[str, str] | None:
         "displayName": mention_label(str(name), user_id),
         "userIdentityType": str(identity),
     }
+
+
+def addressed_by_name(
+    text: str,
+    self_name: str,
+    is_leader: bool,
+    roster_names: list[str] | None = None,
+) -> bool:
+    """True when the plain text addresses this Muse by name or role title.
+
+    Real Graph @ is still preferred. This covers messages that say
+    「Muse 3」「组长」「组长名」 instead of using an @ tag.
+    Only counts when the name/title appears as a vocative (start of
+    message or after punctuation), and no other specific person is
+    the clear target.
+    """
+    plain = html_to_text(text or "")
+    if not plain:
+        return False
+    # Candidates: own display name, and "组长" when we are the leader.
+    candidates: list[str] = []
+    name = (self_name or "").strip()
+    if name and len(name) >= 2:
+        candidates.append(name)
+    if is_leader:
+        candidates.append("组长")
+    # Also match "Muse N" style if the display name is like "Muse 3".
+    if name:
+        candidates.append(name.replace(" ", ""))
+    if not candidates:
+        return False
+    # Vocative: at start, or after punctuation / newline.
+    for cand in candidates:
+        if not cand:
+            continue
+        # Escape for regex
+        esc = re.escape(cand)
+        # At start or after punct/space, not in the middle of a longer word
+        pattern = rf"(?:^|[\s，,。；;：:！!？?]){esc}(?:[\s，,。；;：:！!？?]|$)"
+        if re.search(pattern, plain):
+            return True
+    return False

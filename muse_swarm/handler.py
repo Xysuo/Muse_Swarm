@@ -22,6 +22,7 @@ from muse_swarm.inbox import Inbox, inbox_dir_for
 from muse_swarm.logging_setup import get_logger
 from muse_swarm.graph import ClientError
 from muse_swarm.mentions import (
+    addressed_by_name,
     at_tags,
     build_mention_message,
     html_to_text,
@@ -129,6 +130,13 @@ class Handler:
         mentions = message.get("mentions") or []
         intent = self.parser.intent_for(text, self.self_id, mentions)
         mentioned = mentions_user(message, self.self_id)
+        # Also treat name / role-title address as a mention when there is no real @ of anyone.
+        if not mentioned and not mention_users(message):
+            self_name = str(self.state.data.get("self_name") or "")
+            is_leader = self.state.role_of(team_id, channel_id) == "leader"
+            if addressed_by_name(text, self_name, is_leader):
+                mentioned = True
+                logger.info("按名字/称呼点到本机 id=%s name=%s", message.get("id"), self_name)
         claim = parse_role_claim(text)
         logger.info(
             "处理消息 id=%s intent=%s mentioned=%s",

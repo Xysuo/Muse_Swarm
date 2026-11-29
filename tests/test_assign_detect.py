@@ -203,3 +203,11 @@ def test_loose_leader_phrases_are_recognized():
     assert intent_for_user("担任组员", "").kind == ASSIGN_MEMBER
     assert intent_for_user("叫你组员", "").kind == ASSIGN_MEMBER
     assert intent_for_user("组员", "").kind == ASSIGN_MEMBER
+
+
+def test_name_address_without_at():
+    from muse_swarm.mentions import addressed_by_name
+    assert addressed_by_name("Muse 3 你看一下", "Muse 3", False)
+    assert addressed_by_name("组长，这个怎么处理", "Muse 1", True)
+    assert not addressed_by_name("请做好调研后汇报给组长", "Muse 1", True)
+    assert not addressed_by_name("今天天气不错", "Muse 3", False)
