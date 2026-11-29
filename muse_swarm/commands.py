@@ -17,20 +17,25 @@ ASSIGN_MEMBER = "assign_member"
 ANNOUNCE_MEMBER = "announce_member"
 NONE = "none"
 
-# Fixed formal phrases, plus common loose spoken forms.
-# Loose forms still require a Graph @ mention to bind a target (see _leader_targets).
+# Formal assignment phrases, plus a few explicit spoken forms.
+# Avoid matching recipient uses like 「汇报给组长」「交给组长」「组长是…」.
 _GAP = r"(?:本频道的|本频道|的)?"
 _ASSIGN = re.compile(
     r"(?:"
+    # Formal
     r"(?:请)?你是"
-    r"|(?:请)?(?:你)?(?:担任|任命为|作为|当|做|当上|做成)"
+    r"|(?:请)?(?:你)?(?:担任|任命为|作为)"
     r"|任命(?:[^，。；;\n]{0,24}?)?为"
-    r"|叫(?:[^，。；;\n]{0,16}?)?"
-    r"|(?:是|为)"
+    # Explicit spoken: 叫你组长 / 叫组长 / 你当组长 / 当组长 / 做组长 / 当上组长
+    # but not 做好…组长, 做完…组长, 汇报给组长, 交给组长
+    r"|(?:请)?叫你?"
+    r"|(?:请)?你(?:当|做|当上)"
+    r"|(?<![好完了给交])(?:当|当上)(?!好)"
+    r"|(?<![好完了给交])做(?!好|完|成)"
     r")" + _GAP + r"(组长|组员)"
 )
-# Short messages that just name a role next to an @, e.g. "@Muse1 组长".
-_LOOSE_ROLE = re.compile(r"(?:^|[\s，,。；;：:])(组长|组员)(?:[\s，,。；;：:]|$)")
+# Only a very short message that is essentially just the role word (optionally after an @).
+_LOOSE_ROLE = re.compile(r"^(?:\s|\uE000[^\uE001]*\uE001)*?(组长|组员)\s*$")
 _ANNOUNCE_MEMBER = re.compile(r"我(?:已|已经|来|要|将)?(?:认领|担任|接受|是|成为).{0,12}组员")
 _EN_LEADER = re.compile(
     r"\b(?:(?:please|kindly)\s+)?(?:act|serve)\s+as(?:\s+the|\s+a)?\s+leader\b"
