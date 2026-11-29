@@ -27,6 +27,7 @@ usage() {
     task        拆分、派发、回报、拒绝、审核、交付、关闭
     send        --reply 根消息 或 --new，可 --mention id:名字
     channels    list / add / remove 频道
+    role        list，或 assign <用户|显示名> <role> [--specialty 专长]
 EOF
 }
 
@@ -65,7 +66,7 @@ case "$cmd" in
     need_venv
     exec "$PY" -u -m muse_swarm check
     ;;
-  inbox|roster|task|send|channels)
+  inbox|roster|task|send|channels|role)
     need_venv
     exec "$PY" -u -m muse_swarm "$@"
     ;;

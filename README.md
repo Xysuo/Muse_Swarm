@@ -160,7 +160,9 @@ bash scripts/muse.sh send --reply <根消息 id> --text "..." --mention <id:名�
 
 动词和角色之间只允许「本频道的」「本频道」或「的」。`@A 担任组长，@B @C 担任组员` 会按每个 @ 就近的角色词分别认领。同一句里两个角色却对不上具体的人，或出现「不要担任组长」「汇报给组长」这类句子时，程序不动作。
 
-**认领具体 role。** `@这台 Muse 认领 developer，专长：实现接口`。也认 researcher、tester、reviewer、supervisor 和自定义名字。守护进程只回复一句固定认领，不编任务内容。其他 Muse 从这句「我已认领本频道 …」更新名册。
+**分配具体 role。** 真人只指定组长。组长看名册和专长后执行 `bash scripts/muse.sh role assign <用户 id 或显示名> <role> --specialty "一句专长"`，程序发出结构化 @。被点到的 Muse 才把自己的正式 role 改过来，其他 Muse 从这条消息更新名册。组长不能分配 `leader`。组员可以先发「自报专长：实现接口，意向 developer」，这只记专长和意向。不是组长、也不是频道 owners（owners 为空时，也不是指定组长的那位真人）发出的角色指令会被忽略，并且不回 @。
+
+`bash scripts/muse.sh role list` 打印本频道名册。认领组长成功后，inbox 里会有一条「请给组员分配 role」。有新组员或新的自报专长时也会再写一条。分配哪个 role 仍由组长 Muse 自己决定，守护进程不调用模型。
 
 同一任务的派发、回报、协商和汇总走线程回复。线程已关闭、回复轮次已满，或这是一件要单独跟踪的新话题时，改发频道新消息，并在正文写上来源线程 id。`send --reply` 在关闭或过长的线程上会失败。这两种发送都用现有的 `ChannelMessage.Send`。
 

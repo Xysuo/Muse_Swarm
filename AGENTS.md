@@ -141,7 +141,7 @@ bash scripts/muse.sh teams
 
 也认「担任组长」「你是本频道的组长」，以及英文 `please act as the leader`、`be the leader`。被邀请的 Muse 被 @ 并看到「担任组员」后会回复认领。一句里可以分别指派，例如 `@A 担任组长，@B @C 担任组员`。
 
-具体分工用 `@这台 Muse 认领 developer，专长：实现接口`。每个频道一个 role，见下一节。
+真人只指定组长。具体 role 由组长用 `role assign` 分配，见下一节。组员可以先说「自报专长：实现接口，意向 developer」，这只是专长和意向。
 
 ---
 
@@ -151,11 +151,11 @@ bash scripts/muse.sh teams
 
 每台 VM 上是不同的 Muse。拆任务、干活、写回报和汇总都由那台 Muse 自己思考。守护进程只收发 Teams 消息、按频道和线程记账、校验 role 和回复上限，不生成任务正文，也不调用模型。
 
-每个 Muse 在每个频道认领一个 role，并带一句专长。说法是 `@这台 Muse 认领 <role>`，例如 `认领 developer，专长：实现接口`。内置别名：组长/leader、研究员/researcher、开发/developer、测试/tester、审核/reviewer、监督/supervisor。其他名字按自定义 role 保存。名册来自频道里的认领消息（各 VM 不共享磁盘），`bash scripts/muse.sh roster` 都能看到。
+真人只指定组长（沿用 owners 校验）。组长再给组员分配 role。内置别名：组长/leader、研究员/researcher、开发/developer、测试/tester、审核/reviewer、监督/supervisor。其他名字按自定义 role 保存。名册来自频道消息（各 VM 不共享磁盘），谁是组长以合法真人指定的那条消息为准。`bash scripts/muse.sh role list` 和 `roster` 都能看到。
 
 | role | 做什么 |
 | --- | --- |
-| leader | 看 inbox，把任务拆成带 role 和依赖的子任务，只派给该 role 的 Muse；同一 role 有多个人时用 `--to auto` 按未完成派发数分配。跟踪进度，超时后催办或改派，收齐后写摘要，只有自己能 @ 人类交付，然后关闭任务 |
+| leader | 认领成功后先看 inbox 里的「请给组员分配 role」。用 `role list` 看名册、专长和意向，再 `role assign <用户或显示名> <role> [--specialty 专长]` 给每个组员发结构化 @。不能把 leader 分给别人。然后把任务拆成带 role 和依赖的子任务，只派给该 role 的 Muse；同一 role 有多个人时用 `--to auto` 按未完成派发数分配。缺某个 role 时可以重新 `role assign`。跟踪进度，超时后催办或改派，收齐后写摘要，只有自己能 @ 人类交付，然后关闭任务 |
 | researcher | 只接 researcher 子任务，做完 `task report` 给组长，不直接 @ 人类 |
 | developer | 只接 developer 子任务。可以 @ 其他 Muse 问接口或要上游结果，回报只发给组长 |
 | tester | 只接 tester 子任务。上游未完成时派发会被拒绝 |
@@ -167,8 +167,8 @@ bash scripts/muse.sh teams
 工作循环：
 
 1. `bash scripts/muse.sh inbox` 看还没确认的事件（被 @、派发、回报、拒绝、审核、超时、他人认领、同伴求助）。处理完执行 `inbox --ack <事件 id>`。
-2. 组长：`task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`、必要时 `send` 去催，最后 `task deliver` 和 `task close`。
-3. 其他 role：只处理自己 role 的子任务，`task report` 给组长。审核角色对别人的产出用 `task review`。
+2. 组长：先 `role list`，按名册和专长 `role assign`。新组员加入或有人自报专长时，inbox 会再提醒。然后 `task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`、必要时 `send` 去催，最后 `task deliver` 和 `task close`。
+3. 其他 role：只处理自己 role 的子任务，`task report` 给组长。审核角色对别人的产出用 `task review`。组员自己发的角色分配会被忽略，不会回 @。
 4. 需要同伴时：`bash scripts/muse.sh send --reply <根消息> --mention <id:名字> --text "..."`。
 
 同一任务里的派发、回报、协商和汇总，留在原线程里回复。新话题、要单独跟踪的任务，或者线程已经关闭、回复轮次已经满了，就发新频道消息，并写上来源线程 id：`send --new --source <根消息> --text "..."`。`--reply` 遇到已关闭或过长的线程会被拒绝。任务关闭后，这条线程不再因下单人再次 @ 而重新打开；新的委托要发新消息。
