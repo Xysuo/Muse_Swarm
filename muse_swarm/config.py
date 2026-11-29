@@ -37,9 +37,12 @@ class ChannelRef:
 class GuardSettings:
     max_replies_per_thread: int = 12
     max_pingpong: int = 4
+    pingpong_window_seconds: int = 600
+    max_channel_messages: int = 40
     thread_timeout_seconds: int = 7200
     subtask_timeout_seconds: int = 1800
     task_timeout_seconds: int = 7200
+    ack_timeout_seconds: int = 300
 
 
 @dataclass
@@ -175,12 +178,19 @@ def load_settings(path: Path | None = None) -> Settings:
     guard_raw = raw.get("guard") or {}
     if not isinstance(guard_raw, dict):
         guard_raw = {}
+    subtask_timeout = _positive_int(guard_raw.get("subtask_timeout_seconds"), 1800)
+    ack_timeout = _positive_int(guard_raw.get("ack_timeout_seconds"), 300)
+    if ack_timeout >= subtask_timeout:
+        ack_timeout = max(1, subtask_timeout - 1)
     guard = GuardSettings(
         max_replies_per_thread=_positive_int(guard_raw.get("max_replies_per_thread"), 12),
         max_pingpong=_positive_int(guard_raw.get("max_pingpong"), 4),
+        pingpong_window_seconds=_positive_int(guard_raw.get("pingpong_window_seconds"), 600),
+        max_channel_messages=_positive_int(guard_raw.get("max_channel_messages"), 40),
         thread_timeout_seconds=_positive_int(guard_raw.get("thread_timeout_seconds"), 7200),
-        subtask_timeout_seconds=_positive_int(guard_raw.get("subtask_timeout_seconds"), 1800),
+        subtask_timeout_seconds=subtask_timeout,
         task_timeout_seconds=_positive_int(guard_raw.get("task_timeout_seconds"), 7200),
+        ack_timeout_seconds=ack_timeout,
     )
 
     data_dir = Path(

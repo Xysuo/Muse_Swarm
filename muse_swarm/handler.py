@@ -188,6 +188,42 @@ class Handler:
             )
             return "recorded_member"
 
+        footer = parse_footer(text)
+        footer_kind = footer.get("kind") or ""
+        if footer_kind == "request" and mentioned:
+            self._enqueue(
+                kind="peer_request",
+                message=message,
+                team_id=team_id,
+                channel_id=channel_id,
+                root_id=root_id,
+                sender=sender,
+                text=text,
+                task_id=footer.get("task") or root_id,
+            )
+            return "queued_peer_request"
+        if footer_kind in {"ack", "progress", "blocked", "report", "refuse", "review"}:
+            if self.state.role_of(team_id, channel_id) == "leader":
+                applied = self._apply_member_update(
+                    team_id, channel_id, footer, text, sender, now=now
+                )
+                if applied or mentioned:
+                    self._enqueue(
+                        kind=footer_kind if applied else "mention",
+                        message=message,
+                        team_id=team_id,
+                        channel_id=channel_id,
+                        root_id=root_id,
+                        sender=sender,
+                        text=text,
+                        task_id=footer.get("task") or root_id,
+                    )
+                if applied:
+                    return f"recorded_{footer_kind}"
+                if mentioned:
+                    return "seen_marker"
+                return "ignored_marker"
+
         if not mentioned:
             return "observed_claim" if observed_claim else "ignored_not_mentioned"
 
@@ -232,7 +268,7 @@ class Handler:
             if applied:
                 return f"recorded_{footer_kind}"
         if footer_kind == "assign":
-            accepted = self._mirror_assignment(team_id, channel_id, root_id, footer)
+            accepted = self._mirror_assignment(team_id, channel_id, root_id, footer, now)
             self._enqueue(
                 kind="assignment" if accepted else "wrong_role",
                 message=message,
@@ -754,6 +790,9 @@ class Handler:
         message_id = str(message.get("id") or "")
         if not message_id:
             return
+        visible = html_to_text(text)[:500]
+        if kind == "assignment" and "task ack" not in visible:
+            visible = (visible + " 先在原线程用 task ack 确认已接到再开工；中途进度用 task progress，不要用 task report 报进度。").strip()
         Inbox(inbox_dir_for(self.state.path), self.wake_command).write(
             {
                 "id": message_id,
@@ -765,7 +804,7 @@ class Handler:
                 "message_id": message_id,
                 "sender_id": sender.get("id") or "",
                 "sender_name": sender.get("displayName") or "",
-                "text": html_to_text(text)[:500],
+                "text": visible[:500],
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
         )
@@ -777,6 +816,7 @@ class Handler:
         footer: dict[str, str],
         text: str,
         sender: dict[str, str],
+        now: datetime | None = None,
     ) -> bool:
         if self.state.role_of(team_id, channel_id) != "leader":
             return False
@@ -784,17 +824,42 @@ class Handler:
         if task is None or task.get("status") == "closed":
             return False
         kind = footer.get("kind") or ""
+        moment = now or datetime.now(timezone.utc)
+        active = {"assigned", "acked", "in_progress", "blocked"}
         for sub in task.get("subtasks") or []:
             if sub.get("id") != footer.get("sub"):
                 continue
             plain = strip_footer(text)
-            if kind == "report":
-                if sub.get("assignee_id") and sender["id"] != sub.get("assignee_id"):
+            if sub.get("assignee_id") and sender["id"] != sub.get("assignee_id") and kind != "review":
+                return False
+            if kind == "ack":
+                if sub.get("status") != "assigned":
+                    return False
+                sub["status"] = "acked"
+                sub["acked_at"] = moment.isoformat()
+            elif kind == "progress":
+                if sub.get("status") not in {"acked", "in_progress", "blocked"}:
+                    return False
+                sub["status"] = "in_progress"
+                sub["last_progress"] = plain
+                sub["last_progress_at"] = moment.isoformat()
+                sub["blocked_reason"] = ""
+                sub["blocked_need"] = ""
+            elif kind == "blocked":
+                if sub.get("status") not in active:
+                    return False
+                reason, _, need = plain.partition("需要：")
+                sub["status"] = "blocked"
+                sub["blocked_reason"] = reason.strip()
+                sub["blocked_need"] = need.split("来源线程", 1)[0].strip()
+                sub["blocked_notified"] = False
+            elif kind == "report":
+                if sub.get("status") not in active:
                     return False
                 sub["status"] = "done"
                 sub["report"] = plain
             elif kind == "refuse":
-                if sub.get("assignee_id") and sender["id"] != sub.get("assignee_id"):
+                if sub.get("status") not in active:
                     return False
                 sub["status"] = "refused"
                 sub["refuse_reason"] = plain
@@ -818,6 +883,7 @@ class Handler:
         channel_id: str,
         root_id: str,
         footer: dict[str, str],
+        now: datetime | None = None,
     ) -> bool:
         required = footer.get("role") or ""
         own = self.state.role_of(team_id, channel_id)
@@ -850,6 +916,7 @@ class Handler:
         found["role"] = required
         found["status"] = "assigned"
         found["assignee_id"] = self.self_id
+        found["assigned_at"] = (now or datetime.now(timezone.utc)).isoformat()
         self.state.put_task(team_id, channel_id, task)
         return True
 

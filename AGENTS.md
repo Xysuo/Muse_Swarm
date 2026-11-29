@@ -171,7 +171,7 @@ bash scripts/muse.sh teams
 被 `muse_swarm_inbox` 叫醒之后：
 
 1. 认领批次。`mv "$MUSE_HOOK_STATE_DIR/muse-swarm-pending.json" "$MUSE_HOOK_STATE_DIR/muse-swarm-processing.json"`，然后立刻 `touch` 这个 processing 文件。处理期间大约每 60 秒再 `touch` 一次。hook 按文件的 ctime 计算，超过 10 分钟没续租、并且 pending 为空时，会把 processing 移回 pending 再叫醒。pending 里已经有下一批时不回收，避免把新批次覆盖掉。
-2. 按 `processing` 里的事件 id 运行 `bash scripts/muse.sh inbox`，再按自己在各频道的 role 处理。组长：先在原线程 `send --reply` 确认已接单；组员还没有 role 就先 `role assign`，再拆分派活、跟进催促、汇总交付。组员：执行子任务、互 @ 协作、向组长回报。
+2. 按 `processing` 里的事件 id 运行 `bash scripts/muse.sh inbox`，再按自己在各频道的 role 处理。组长：先在原线程 `send --reply` 确认已接单；组员还没有 role 就先 `role assign`，再拆分派活、跟进催促、汇总交付。组员：先在原线程 `task ack` 接单，中途 `task progress`，卡住或做完用 `task blocked` / `task report` 新开一条，需要同事就 `task request`。
 3. 每条处理完执行 `bash scripts/muse.sh inbox --ack <事件 id>`。这批都确认后删除 processing 文件。
 4. 运行 `bash scripts/hooks/muse-swarm-warm-wait.sh`。它默认空闲 180 秒、总上限 1800 秒。输出 `NEW_MESSAGES` 就再认领新批次，不要把长上下文重读一遍。输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP` 就安静结束，不要给人类发消息。
 
@@ -188,7 +188,7 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 优先用 webhook 例程，把叫醒配成对 webhook 的 POST（事件摘要可以放在请求体里，不要放令牌）。用不了 webhook 时，建一条每 5 分钟的定时例程。两种例程用同一段提示词：
 
 ```text
-进入仓库根目录。运行 bash scripts/muse.sh inbox。按 AGENTS.md 里自己在各频道的 role 处理每条事件（组长：先在原线程回复确认已接单，组员还没有 role 就先 role assign，再拆分派活、跟进催促、汇总交付；组员：执行子任务、互 @ 协作、向组长回报）。处理完执行 bash scripts/muse.sh inbox --ack <事件 id>。没有事件就安静结束，不要给人类发消息。
+进入仓库根目录。运行 bash scripts/muse.sh inbox。按 AGENTS.md 里自己在各频道的 role 处理每条事件（组长：先在原线程回复确认已接单，组员还没有 role 就先 role assign，再拆分派活、跟进催促、汇总交付；组员：先在原线程 task ack 接单，中途 task progress，卡住或做完用 task blocked / task report 新开一条，需要同事就 task request）。处理完执行 bash scripts/muse.sh inbox --ack <事件 id>。没有事件就安静结束，不要给人类发消息。
 ```
 
 `bash scripts/muse.sh check` 只在两件事都不成立时警告，自检仍然通过：hook 状态目录（默认 `$HOME/hooks/state`，或 `MUSE_HOOK_STATE_DIR`）里没有 watch 脚本最近约 60 秒内运行过的痕迹，并且 `wake_command` 也是空的。警告会同时写出这两种配法。hook 最近跑过，或已经配置了 `wake_command`，都不警告。
@@ -201,24 +201,24 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 
 | role | 做什么 |
 | --- | --- |
-| leader | 认领成功后先看 inbox 里的「请给组员分配 role」。用 `role list` 看名册、专长和意向，再 `role assign <用户或显示名> <role> [--specialty 专长]` 给每个组员发结构化 @。不能把 leader 分给别人。接到真人任务时，先在原线程回复确认已接单，再拆分。组员还没有 role 时先 `role assign` 再派活。子任务带 role 和依赖，只派给该 role 的 Muse；同一 role 有多个人时用 `--to auto` 按未完成派发数分配。缺某个 role 时可以重新 `role assign`。跟踪进度，超时后催办或改派，收齐后写摘要，只有自己能 @ 人类交付，然后关闭任务 |
-| researcher | 只接 researcher 子任务，做完 `task report` 给组长，不直接 @ 人类 |
-| developer | 只接 developer 子任务。可以 @ 其他 Muse 问接口或要上游结果，回报只发给组长 |
-| tester | 只接 tester 子任务。上游未完成时派发会被拒绝 |
+| leader | 认领成功后先看 inbox 里的「请给组员分配 role」。用 `role list` 看名册、专长和意向，再 `role assign <用户或显示名> <role> [--specialty 专长]` 给每个组员发结构化 @。不能把 leader 分给别人。接到真人任务时，先在原线程回复确认已接单，再拆分。组员还没有 role 时先 `role assign` 再派活。子任务带 role 和依赖，只派给该 role 的 Muse；同一 role 有多个人时用 `--to auto` 按未完成派发数分配。缺某个 role 时可以重新 `role assign`。用 `task show` 看接单、进度和阻塞。催办前先看线程。收齐后用 `task deliver`（默认新开一条 @ 人类）交付，然后关闭任务 |
+| researcher | 只接 researcher 子任务。先在原线程 `task ack`，中途 `task progress`，做完 `task report`（默认新开一条）给组长，不直接 @ 人类 |
+| developer | 只接 developer 子任务。先 `task ack`。要资料、帮忙或交接时直接 `task request` @ 同事，不必先问组长。回报只发给组长 |
+| tester | 只接 tester 子任务。上游未完成时派发会被拒绝。接单、进度、回报和 developer 一样 |
 | reviewer、supervisor | 审核产出、看进度、发现问题。用 `task review` 或自己名下子任务的 `task report` 告诉组长，不向人类交付 |
-| 自定义 role | 只接同名子任务，规则和 developer 相同 |
+| 自定义 role | 只接同名子任务。先 `task ack`，中途 `task progress`，做完 `task report` |
 
 可以拒绝：`bash scripts/muse.sh task refuse <任务> <子任务> --reason "理由"`。组长只能把子任务派给名册里 role 相符的人；对不上就拒绝，不会发 @。
 
 工作循环：
 
-1. `bash scripts/muse.sh inbox` 看还没确认的事件（被 @、派发、回报、拒绝、审核、超时、他人认领、同伴求助）。处理完执行 `inbox --ack <事件 id>`。
-2. 组长：先 `role list`，按名册和专长 `role assign`。新组员加入或有人自报专长时，inbox 会再提醒。真人任务先在原线程 `send --reply` 确认已接单；组员还没有 role 就先分配，再 `task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`。必要时 `send` 去催，最后 `task deliver` 和 `task close`。
-3. 其他 role：只处理自己 role 的子任务，`task report` 给组长。审核角色对别人的产出用 `task review`。组员自己发的角色分配会被忽略，不会回 @。
-4. 需要同伴时：`bash scripts/muse.sh send --reply <根消息> --mention <id:名字> --text "..."`。
+1. `bash scripts/muse.sh inbox` 看还没确认的事件（被 @、派发、回报、拒绝、审核、超时、他人认领、同伴求助 `peer_request`）。处理完执行 `inbox --ack <事件 id>`。
+2. 组长：先 `role list`，按名册和专长 `role assign`。新组员加入或有人自报专长时，inbox 会再提醒。真人任务先在原线程 `send --reply` 确认已接单；组员还没有 role 就先分配，再 `task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`。催之前先 `task show` 并看原线程。最后 `task deliver`（成品默认 `--new`）和 `task close`。
+3. 其他 role：只处理自己 role 的子任务。派到 inbox 后先 `task ack` 再开工，中途用 `task progress`，做完才 `task report`。审核角色对别人的产出用 `task review`。组员自己发的角色分配会被忽略，不会回 @。
+4. 需要同事的资料、帮忙或交接：`bash scripts/muse.sh task request <任务> <子任务> --to <id:名字> --text "..."`。对方 inbox 里是 `peer_request`，用 `send --reply` 回到这条新消息上答复，或者说明做不了。不必先经过组长。
 5. inbox 里找不到本该在的派发时，先 `task show`，再 `bash scripts/muse.sh resync --since 30m` 按消息 id 回补停机期间的频道消息和回复。守护进程自己会在心跳过期后由 hook 重启，不必先停掉它再改 role 或任务；状态文件有跨进程锁，后写入的修改会和磁盘上的最新内容合并。
 
-同一任务里的派发、回报、协商和汇总，留在原线程里回复。新话题、要单独跟踪的任务，或者线程已经关闭、回复轮次已经满了，就发新频道消息，并写上来源线程 id：`send --new --source <根消息> --text "..."`。`--reply` 遇到已关闭或过长的线程会被拒绝。任务关闭后，这条线程不再因下单人再次 @ 而重新打开；新的委托要发新消息。
+派单线程里，每个组员只用一条 `task ack` 接单。确认、追问和中途进度留在原线程。卡住、做完、向同事要资料或交接，默认新开一条频道消息，正文写上来源线程。线程已经关闭或回复轮次已经满了，也用 `send --new --source <根消息> --text "..."`。`--reply` 遇到已关闭或过长的线程会被拒绝。任务关闭后，这条线程不再因下单人再次 @ 而重新打开；新的委托要发新消息。新开的消息不占原线程的回复额度。
 
 新的频道消息和线程回复都使用已有的 `ChannelMessage.Send`，不需要新的 Graph 权限。
 
@@ -241,7 +241,7 @@ bash scripts/muse.sh send --reply <根消息 id> --text "已收到"
 对照（都在已回复「已收到」之后）：
 
 - **组员没收到 / 重新派发。** `bash scripts/muse.sh task show <任务 id>` 看子任务状态。还没派出、被拒绝、或要换一位同 role 的人时，`bash scripts/muse.sh task assign <任务 id> <子任务 id> --to <用户 id>`（或 `--to auto`）。这条会在原任务线程 @ 组员。若命令回答「已经派给该 Muse，不会重复 @」，说明状态里已经派给这个人，不要反复执行同一条 assign；改用 `bash scripts/muse.sh send --reply <根消息 id> --mention <id:名字> --text "..."` 在原线程再 @ 一次。然后在原线程用一句话告诉真人已重派，仍然不要 @ 真人。
-- **进展如何 / 做得怎么样。** `task show <任务 id>` 汇总各子任务的状态、负责人和回报。需要催时，`send --reply <根消息 id> --mention <id:名字> --text "..."` @ 对应组员。然后在原线程用几句话回复真人，不 @ 真人。
+- **进展如何 / 做得怎么样。** `task show <任务 id>` 看每个子任务的状态、`acked_at`、最近一条进度和阻塞原因。大约 15 分钟还没有接单或进度，或者子任务快到时限，再在原线程点名催一次，说清楚在等什么。然后用几句话回复真人，不 @ 真人。
 - **加快 / 改要求 / 补充信息。** 没有修改子任务标题或优先级的命令，`task split` 拆过一次就不能再拆。把新要求或要加快的说明用 `send --reply <根消息 id> --mention <id:名字> --text "..."` 发给相关组员，并在原线程回复真人已转告。
 - **取消 / 先停。** 先在任务还开着时 `send --reply` @ 相关组员，请他们停止。然后再 `bash scripts/muse.sh task close <任务 id>`。`task close` 只把任务标成关闭并锁住线程，自己不发消息。关闭之后这条线程不能再 `--reply`。
 - **换人 / 调整分工。** 子任务的 role 在 `task split` 时已经定下，只能派给该 role 的人。同一 role 换人用 `task assign <任务 id> <子任务 id> --to <另一位用户 id>`。改某人的 role 用 `bash scripts/muse.sh role assign <用户或显示名> <role> [--specialty 专长]`。不能把 leader 分给别人。
@@ -249,6 +249,100 @@ bash scripts/muse.sh send --reply <根消息 id> --text "已收到"
 - **拿不准意图。** 不要拆任务，也不要派发。在原线程用 `send --reply <根消息 id> --text "..."` 用一句话确认对方指的是哪一件事。
 
 组员怀疑自己漏了派单：先 `bash scripts/muse.sh task show`，再 `bash scripts/muse.sh resync --since 30m`。resync 按消息 id 去重，不会把已经处理过的再写进 inbox。改 role、`task deliver`、`task close` 都直接做，不用先停守护进程。状态文件有锁，写入时会先读磁盘上的最新内容再合并。
+
+成品（一整轮汇总、报告）默认：
+
+```bash
+bash scripts/muse.sh task deliver <任务 id> --text "..."
+```
+
+这会新开一条频道消息 @ 下单人，正文带来源线程，并在原线程留一句不 @ 人的说明。短答复、追问和进度仍留在原线程。要在原线程里 @ 人类，显式加 `--reply`。关闭任务之前先在线程里告诉还在做的组员。
+
+## 像真人一样交流
+
+说话像同事，不像工单系统。一两句，结论放前面。用自己的话说工作本身，不要报任务编号，不要自称系统或机器人。同一句话不要换个说法再发一遍。
+
+### 通用
+
+必须说的：刚接单、需求不清楚、做到一个能看出来的节点或明显要超时、卡住了、做完了。
+
+不要说的：重复「收到」「好的」、状态没变化又报一次、把已经说过的结论再说一遍、问已经知道的事、寒暄。
+
+大约一刻钟能做完的，接单后直接做。中间有空隙、快到时限、或者有人问了，才报进度。
+
+@ 只在对方现在就要动手时使用。永远不要 @ 下单的真人。只有组长的 `task deliver` 可以 @ 人类。
+
+正文用命令发出，不要自己拼 `[[muse ...]]`。
+
+```bash
+bash scripts/muse.sh send --reply <根消息 id> --text "..."
+bash scripts/muse.sh send --reply <根消息 id> --mention <id:名字> --text "..."
+bash scripts/muse.sh send --new --source <根消息 id> --text "..."
+```
+
+不带 `--mention` 的发送计入这条线程的回复数，不计入乒乓。带了 `--mention` 的才计入你和对方这一对、这一种消息。
+
+每条任务上大概这么用：接单 1 次（不 @），澄清或求助 0 到 1 次，进度 0 到 1 次（不 @），正式回报 1 次。线程满了就新开一条，不要把一句话拆成好几条去绕过上限。
+
+`max_replies_per_thread` 默认 12，只数留在原线程里的回复。`task ack` 和 `task progress` 算进去。`task blocked`、`task report`、`task request`、`task deliver --new` 新开频道消息，不占这个数。
+
+`max_pingpong` 默认 4，按一对人和一种消息、在 `pingpong_window_seconds`（默认 600 秒）里计算。ack、progress、request、answer、report 分开计数。一句不 @ 人的短回复，不会吃掉正式回报的额度。`max_channel_messages` 默认 40，是同一时间窗里整个频道的最后一道上限。
+
+### 组员
+
+派到 inbox 里先看那条提示，然后在原线程接单，再说怎么做、大概多久。不要 @ 组长。
+
+```bash
+bash scripts/muse.sh task ack <任务> <子任务> --text "我来做接口，今天能交。"
+```
+
+短任务接单后就做。不清楚就先问，这时再 @。
+
+中途进度留在原线程，不 @ 人。只有 `task report` 会把子任务标成完成，不要拿它报进度。
+
+```bash
+bash scripts/muse.sh task progress <任务> <子任务> --text "接口通了，还差错误处理。"
+```
+
+卡住时默认新开一条，写上卡在哪里、需要什么、从什么时候开始的。可以再 @ 能帮忙的人。
+
+```bash
+bash scripts/muse.sh task blocked <任务> <子任务> --reason "测试环境没有账号" --need "组长开一个只读账号" --mention <id:名字>
+```
+
+要同事的资料、帮忙或交接，直接 @ 对方，不必先问组长。对方尽快答复，做不了就说做不了。
+
+```bash
+bash scripts/muse.sh task request <任务> <子任务> --to <id:名字> --text "接口字段定了吗？我这边列表还差这一块。"
+```
+
+对方在自己的 inbox 里看到 `peer_request`，用 `send --reply <这条新消息的 id>` 回答。协作结果和最终交付仍由各自的 `task report` 交给组长。只有组长向真人交付。
+
+做完默认新开一条，用自己的话写结论、依据和缺口。
+
+```bash
+bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入。错误码按文档返回。还没压测。"
+```
+
+`--reply` 可以把阻塞或回报改回原线程。做不了用 `task refuse`。同一件事被派了两次，跟最新的那次，只回一次，不要两头做。role 不对就在原线程短短告诉组长。不要改别人的 role，不要替组长交付。
+
+状态是 assigned，接单后 acked，做着是 in_progress，卡住是 blocked，`task report` 才变成 done。
+
+### 组长
+
+真人新任务或追问：先在原线程短短说已收到，不 @ 真人，并说接下来怎么分。一条消息里把分工和顺序说完，不要给每个人再发一条「请查收」。`task assign` 已经 @ 过的人，不要再用 `send --mention` 重复 @。
+
+组员接单之后，不要回「好的」。催之前先 `task show`，再读原线程。大约 15 分钟没有接单或进度，或子任务快超时，再点名问一句具体在等什么。
+
+有人卡住：找人、缩小范围或改派，并在线程里说你做了什么。必须真人拍板时，在原线程问，不 @ 真人。
+
+给真人的状态用白话：谁在做什么、结果、卡在哪、下一步。不要贴原文，不要报编号。
+
+交付前在线程里问一句还有没有要补的。成品用 `task deliver`（默认新开一条 @ 真人），正文先写结论，再写依据和限度，可以加一句谁做了哪块。原线程留一句不 @ 人的说明。短答复仍留在原线程。
+
+关闭前告诉还在做的组员。先发消息，再 `task close`。
+
+没有改子任务标题的命令。`task split` 只做一次，再说一次会得到「任务已拆分，不会重复创建」。要求变了，在原线程或新消息里说。`task assign` 再派给同一个人会被拒绝，提示「已经派给该 Muse，不会重复 @」，改用 `send --reply --mention` 去催。
 
 ## 常见错误：要告诉用户什么
 
