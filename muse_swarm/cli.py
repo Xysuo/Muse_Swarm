@@ -18,11 +18,15 @@ from muse_swarm.ops import (
     resolve_channel,
     role_assign,
     send,
+    task_ack,
     task_assign,
+    task_blocked,
     task_close,
     task_deliver,
+    task_progress,
     task_refuse,
     task_report,
+    task_request,
     task_review,
     task_show,
     task_split,
@@ -215,11 +219,40 @@ def _add_work_parsers(sub: argparse._SubParsersAction) -> None:
     assign.add_argument("task_id")
     assign.add_argument("sub_id")
     assign.add_argument("--to", required=True)
+    ack = task_sub.add_parser("ack")
+    _add_channel_flags(ack)
+    ack.add_argument("task_id")
+    ack.add_argument("sub_id")
+    ack.add_argument("--text", default="")
+    progress = task_sub.add_parser("progress")
+    _add_channel_flags(progress)
+    progress.add_argument("task_id")
+    progress.add_argument("sub_id")
+    progress.add_argument("--text", required=True)
+    blocked = task_sub.add_parser("blocked")
+    _add_channel_flags(blocked)
+    blocked.add_argument("task_id")
+    blocked.add_argument("sub_id")
+    blocked.add_argument("--reason", required=True)
+    blocked.add_argument("--need", required=True)
+    blocked.add_argument("--mention", action="append", default=[])
+    blocked_place = blocked.add_mutually_exclusive_group()
+    blocked_place.add_argument("--new", action="store_true", help="新开一条频道消息，默认")
+    blocked_place.add_argument("--reply", action="store_true", help="改回原任务线程")
+    request = task_sub.add_parser("request")
+    _add_channel_flags(request)
+    request.add_argument("task_id")
+    request.add_argument("sub_id")
+    request.add_argument("--to", required=True)
+    request.add_argument("--text", required=True)
     report = task_sub.add_parser("report")
     _add_channel_flags(report)
     report.add_argument("task_id")
     report.add_argument("sub_id")
     report.add_argument("--text", required=True)
+    report_place = report.add_mutually_exclusive_group()
+    report_place.add_argument("--new", action="store_true", help="新开一条频道消息，默认")
+    report_place.add_argument("--reply", action="store_true", help="改回原任务线程")
     refuse = task_sub.add_parser("refuse")
     _add_channel_flags(refuse)
     refuse.add_argument("task_id")
@@ -234,6 +267,9 @@ def _add_work_parsers(sub: argparse._SubParsersAction) -> None:
     _add_channel_flags(deliver)
     deliver.add_argument("task_id")
     deliver.add_argument("--text", required=True)
+    deliver_place = deliver.add_mutually_exclusive_group()
+    deliver_place.add_argument("--new", action="store_true", help="新开一条频道消息交给人类，默认")
+    deliver_place.add_argument("--reply", action="store_true", help="在原线程 @ 人类")
     close = task_sub.add_parser("close")
     _add_channel_flags(close)
     close.add_argument("task_id")
@@ -434,9 +470,18 @@ def _task_command(runtime: Runtime, team_id: str, channel_id: str, args: argpars
             print(f"任务 {task.get('id')} 状态 {task.get('status')} 下单人 {task.get('requester_id') or '-'}")
             for sub in task.get("subtasks") or []:
                 deps = ",".join(sub.get("depends_on") or []) or "-"
+                extra = ""
+                if sub.get("acked_at"):
+                    extra += f" acked_at={sub.get('acked_at')}"
+                if sub.get("last_progress"):
+                    extra += f" 进度={sub.get('last_progress')}"
+                if sub.get("blocked_reason"):
+                    extra += f" 阻塞={sub.get('blocked_reason')}"
+                    if sub.get("blocked_need"):
+                        extra += f" 需要={sub.get('blocked_need')}"
                 print(
                     f"- {sub.get('id')} {sub.get('title')} role={sub.get('role')} "
-                    f"status={sub.get('status')} assignee={sub.get('assignee_id') or '-'} 依赖={deps}"
+                    f"status={sub.get('status')} assignee={sub.get('assignee_id') or '-'} 依赖={deps}{extra}"
                 )
         return 0
     if args.task_cmd == "split":
@@ -447,8 +492,45 @@ def _task_command(runtime: Runtime, team_id: str, channel_id: str, args: argpars
         task_assign(runtime, team_id, channel_id, args.task_id, args.sub_id, args.to)
         print(f"已派发 {args.task_id} {args.sub_id}")
         return 0
+    if args.task_cmd == "ack":
+        task_ack(runtime, team_id, channel_id, args.task_id, args.sub_id, args.text)
+        print(f"已确认接到 {args.task_id} {args.sub_id}")
+        return 0
+    if args.task_cmd == "progress":
+        task_progress(runtime, team_id, channel_id, args.task_id, args.sub_id, args.text)
+        print(f"已记下进度 {args.task_id} {args.sub_id}")
+        return 0
+    if args.task_cmd == "blocked":
+        task_blocked(
+            runtime,
+            team_id,
+            channel_id,
+            args.task_id,
+            args.sub_id,
+            args.reason,
+            args.need,
+            _parse_mentions(args.mention),
+            as_new=not args.reply,
+        )
+        print(f"已标成阻塞 {args.task_id} {args.sub_id}")
+        return 0
+    if args.task_cmd == "request":
+        people = _parse_mentions([args.to])
+        if not people:
+            raise OpsError("请用 --to id:名字 指定同事")
+        task_request(runtime, team_id, channel_id, args.task_id, args.sub_id, people[0], args.text)
+        print(f"已请同事帮忙 {args.task_id} {args.sub_id}")
+        return 0
     if args.task_cmd == "report":
-        task_report(runtime, team_id, channel_id, args.task_id, args.sub_id, args.text)
+        task_report(
+            runtime,
+            team_id,
+            channel_id,
+            args.task_id,
+            args.sub_id,
+            args.text,
+            as_new=not args.reply,
+        )
         print("已回报组长")
         return 0
     if args.task_cmd == "refuse":
@@ -460,7 +542,14 @@ def _task_command(runtime: Runtime, team_id: str, channel_id: str, args: argpars
         print("已向组长提交审核")
         return 0
     if args.task_cmd == "deliver":
-        task_deliver(runtime, team_id, channel_id, args.task_id, args.text)
+        task_deliver(
+            runtime,
+            team_id,
+            channel_id,
+            args.task_id,
+            args.text,
+            as_new=not args.reply,
+        )
         print("已向人类交付")
         return 0
     if args.task_cmd == "close":

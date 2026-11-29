@@ -123,6 +123,7 @@ def sweep_timeouts(state: Any, settings: Any, now: datetime) -> int:
     guard = settings.guard
     sub_limit = int(getattr(guard, "subtask_timeout_seconds", 0) or 0)
     task_limit = int(getattr(guard, "task_timeout_seconds", 0) or 0)
+    ack_limit = int(getattr(guard, "ack_timeout_seconds", 0) or 0)
     wrote = 0
     changed = False
     for team_id, channel_id, task in state.iter_tasks():
@@ -151,33 +152,79 @@ def sweep_timeouts(state: Any, settings: Any, now: datetime) -> int:
             task["timeout_notified"] = True
             changed = True
             wrote += 1
-        if sub_limit <= 0:
-            continue
         for sub in task.get("subtasks") or []:
             if not isinstance(sub, dict):
                 continue
-            if sub.get("status") != "assigned" or sub.get("timeout_notified"):
-                continue
+            status = sub.get("status")
+            if status == "blocked" and not sub.get("blocked_notified"):
+                inbox.write(
+                    {
+                        "id": f"blocked:{task.get('id')}:{sub.get('id')}",
+                        "kind": "blocked",
+                        "team_id": team_id,
+                        "channel_id": channel_id,
+                        "task_id": task.get("id") or "",
+                        "thread_id": task.get("root_id") or task.get("id") or "",
+                        "subtask_id": sub.get("id") or "",
+                        "text": "子任务卡住了：" + str(sub.get("blocked_reason") or "需要处理"),
+                        "created_at": now.isoformat(),
+                    }
+                )
+                sub["blocked_notified"] = True
+                changed = True
+                wrote += 1
             assigned = parse_dt(sub.get("assigned_at"))
-            if assigned is None or (now - assigned).total_seconds() < sub_limit:
+            age = None if assigned is None else (now - assigned).total_seconds()
+            active = status in {"assigned", "acked", "in_progress", "blocked"}
+            if (
+                active
+                and sub_limit > 0
+                and age is not None
+                and age >= sub_limit
+                and not sub.get("timeout_notified")
+            ):
+                inbox.write(
+                    {
+                        "id": f"timeout:{task.get('id')}:{sub.get('id')}",
+                        "kind": "timeout",
+                        "team_id": team_id,
+                        "channel_id": channel_id,
+                        "task_id": task.get("id") or "",
+                        "thread_id": task.get("root_id") or task.get("id") or "",
+                        "subtask_id": sub.get("id") or "",
+                        "text": "子任务已超时",
+                        "created_at": now.isoformat(),
+                    }
+                )
+                sub["timeout_notified"] = True
+                sub["ack_timeout_notified"] = True
+                changed = True
+                wrote += 1
                 continue
-            event_id = f"timeout:{task.get('id')}:{sub.get('id')}"
-            inbox.write(
-                {
-                    "id": event_id,
-                    "kind": "timeout",
-                    "team_id": team_id,
-                    "channel_id": channel_id,
-                    "task_id": task.get("id") or "",
-                    "thread_id": task.get("root_id") or task.get("id") or "",
-                    "subtask_id": sub.get("id") or "",
-                    "text": "子任务已超时",
-                    "created_at": now.isoformat(),
-                }
-            )
-            sub["timeout_notified"] = True
-            changed = True
-            wrote += 1
+            if (
+                status == "assigned"
+                and not sub.get("acked_at")
+                and ack_limit > 0
+                and age is not None
+                and age >= ack_limit
+                and not sub.get("ack_timeout_notified")
+            ):
+                inbox.write(
+                    {
+                        "id": f"ack-timeout:{task.get('id')}:{sub.get('id')}",
+                        "kind": "ack_timeout",
+                        "team_id": team_id,
+                        "channel_id": channel_id,
+                        "task_id": task.get("id") or "",
+                        "thread_id": task.get("root_id") or task.get("id") or "",
+                        "subtask_id": sub.get("id") or "",
+                        "text": "子任务已派出，还没有确认接到",
+                        "created_at": now.isoformat(),
+                    }
+                )
+                sub["ack_timeout_notified"] = True
+                changed = True
+                wrote += 1
     if changed:
         state.save()
     return wrote

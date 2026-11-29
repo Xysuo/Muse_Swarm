@@ -24,7 +24,8 @@ usage() {
     check       再跑一遍本地自检
     inbox       查看本机待处理事件，--ack ID 确认已处理
     roster      查看本频道的 role 名册
-    task        拆分、派发、回报、拒绝、审核、交付、关闭
+    task        拆分、派发、接单、进度、阻塞、互助、回报、拒绝、审核、交付、关闭
+                成品默认 task deliver --new；卡壳和回报默认新开频道消息
     send        --reply 根消息 或 --new，可 --mention id:名字
     channels    list / add / remove 频道
     role        list，或 assign <用户|显示名> <role> [--specialty 专长]

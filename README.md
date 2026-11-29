@@ -75,9 +75,12 @@ chmod 600 config.json
 | `recent_thread_limit` | 本机参与过、继续拉回复的 thread 上限，默认 10 |
 | `reply_scan_limit` | 每轮按游标额外拉取回复的根消息数，默认 15 |
 | `reply_lookback_hours` | 本机已经参与过的 thread，在多少小时内继续扫描回复，默认 24 |
-| `guard.max_replies_per_thread` | 每条 thread 本机最多发多少条回复，默认 12 |
-| `guard.max_pingpong` | 本机对同一个对话人最多回复多少次，默认 4 |
+| `guard.max_replies_per_thread` | 每条 thread 本机最多发多少条回复，默认 12。`send --new` 和 `task blocked` / `task report` / `task request` / `task deliver --new` 不占这个额度 |
+| `guard.max_pingpong` | 同一对人和同一种消息，在时间窗里最多多少条，默认 4。不带 `--mention` 的 `send`、`task ack`、`task progress` 不计。ack、progress、request、answer、report 分开计数，短回复不占正式回报的额度 |
+| `guard.pingpong_window_seconds` | 上面这种计数的时间窗，默认 600 秒 |
+| `guard.max_channel_messages` | 同一频道、同一时间窗里本机最多发出多少条，默认 40，用来挡住整频道刷屏 |
 | `guard.thread_timeout_seconds` | 线程静默超过这么多秒就停止回复，默认 7200 |
+| `guard.ack_timeout_seconds` | 派出去还没 `task ack` 时，多久提醒组长一次，默认 300，必须小于子任务超时 |
 
 环境变量覆盖同名配置。`MUSE_CONFIG` 可以指向另一份 JSON。`MUSE_DATA_DIR` 可以改运行时目录，默认是仓库下的 `var/`。
 
@@ -176,8 +179,8 @@ bash scripts/muse.sh send --reply <根消息 id> --text "..." --mention <id:名�
 
 | 条件 | 行为 |
 | --- | --- |
-| 本机回复数达到 `max_replies_per_thread` | 发一条「已达回复轮次上限」，然后停止 |
-| 本机对同一个人的回复数达到 `max_pingpong` | 发一条「往来次数已达上限」，然后停止 |
+| 本机回复数达到 `max_replies_per_thread` | 发一条「已达回复轮次上限」，然后停止。新开的频道消息不计入这条线程 |
+| 同一对人和同一种消息在 `pingpong_window_seconds` 内达到 `max_pingpong` | 发一条「往来次数已达上限」，然后停止。旧状态里按人累计的整数仍视为已经到达上限 |
 | 距离上次活动超过 `thread_timeout_seconds` | 发一条「已超时」，然后停止。发说明时不会把活动时间刷新掉 |
 | `locked` 收口锁定 | 不再回复，也不发说明 |
 | 以上任一已经提示过 | 再来消息也保持沉默 |
@@ -185,7 +188,9 @@ bash scripts/muse.sh send --reply <根消息 id> --text "..." --mention <id:名�
 
 任何一条 thread 里，上限说明总共只发一次。
 
-组长交付用 `muse.sh task deliver`，只 @ 下单人。`muse.sh task close` 同时锁住任务和线程。认领流程本身不会自动收口。任务关闭后，下单人再次 @ 也不会把这条线程打开。
+成品交付用 `muse.sh task deliver`（默认 `--new`）：新开一条频道消息 @ 下单人，正文写上来源线程，再在原线程留一句不 @ 人的「结果已另发一条频道消息。」线程已经满了就只发新消息，仍然标成已交付。`--reply` 改回在原线程 @ 下单人。`muse.sh task close` 同时锁住任务和线程，关闭之后 `--new` 也不能绕过这把锁。认领流程本身不会自动收口。任务关闭后，下单人再次 @ 也不会把这条线程打开。
+
+组员之间可以直接 `task request`，不必先经过组长。协作怎么做，写在 AGENTS.md 的「像真人一样交流」。
 
 守护进程第一次启动会记下 `ignore_before`（大约是启动时刻往前 2 分钟）。更早的历史消息不会回复，避免一开机就把旧帖回一遍。这个时间写进状态文件后不再前移，所以重启不会把停机期间的新消息漏掉；已经处理过的消息 id 会去重。
 

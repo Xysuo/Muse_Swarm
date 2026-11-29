@@ -14,7 +14,15 @@ from typing import Any
 from muse_swarm import texts
 from muse_swarm.config import GuardSettings, Settings
 from muse_swarm.graph import ClientError
-from muse_swarm.guard import evaluate, lock_thread, record_notice, record_reply
+from muse_swarm.guard import (
+    channel_over_limit,
+    evaluate,
+    lock_thread,
+    parse_dt,
+    pingpong_over_limit,
+    record_notice,
+    record_reply,
+)
 from muse_swarm.inbox import Inbox, inbox_dir_for
 from muse_swarm.mentions import build_mention_message
 from muse_swarm.protocol import protocol_footer
@@ -199,15 +207,179 @@ def task_assign(
         leader=rt.self_id,
     )
     text = f"{sub['title']}\n{footer}"
-    _post_task_message(rt, team_id, channel_id, task["root_id"], text, [_public_person(person)], now)
+    _post_task_message(
+        rt,
+        team_id,
+        channel_id,
+        task["root_id"],
+        text,
+        [_public_person(person)],
+        now,
+        kind="assign",
+    )
     sub["status"] = "assigned"
     sub["assignee_id"] = target_id
     sub["assigned_at"] = now.isoformat()
+    sub["acked_at"] = None
+    sub["last_progress"] = ""
+    sub["last_progress_at"] = None
+    sub["blocked_reason"] = ""
+    sub["blocked_need"] = ""
     sub["timeout_notified"] = False
+    sub["ack_timeout_notified"] = False
+    sub["blocked_notified"] = False
     sub["refuse_reason"] = ""
     rt.state.put_task(team_id, channel_id, task)
     rt.state.save()
     return sub
+
+
+_ACTIVE = {"assigned", "acked", "in_progress", "blocked"}
+
+
+def task_ack(
+    rt: Runtime,
+    team_id: str,
+    channel_id: str,
+    task_id: str,
+    sub_id: str,
+    text: str = "",
+) -> None:
+    """One in-thread acceptance. Does not @ the leader and does not count ping-pong."""
+    task, sub = _own_subtask(rt, team_id, channel_id, task_id, sub_id)
+    if sub.get("status") != "assigned":
+        raise OpsError("只有刚派来、还没确认的子任务需要 task ack")
+    now = rt.clock()
+    words = text.strip() or "我接了，开始做。"
+    body = f"{words}\n{protocol_footer(kind='ack', task=task_id, sub=sub_id)}"
+    _post_task_message(
+        rt,
+        team_id,
+        channel_id,
+        task.get("root_id") or task_id,
+        body,
+        [],
+        now,
+        kind="ack",
+        count_pingpong=False,
+        allow_overflow=False,
+    )
+    sub = _refresh_sub(rt, team_id, channel_id, task_id, sub_id)
+    sub["status"] = "acked"
+    sub["acked_at"] = now.isoformat()
+    rt.state.put_task(team_id, channel_id, rt.state.get_task(team_id, channel_id, task_id))
+    rt.state.save()
+
+
+def task_progress(
+    rt: Runtime,
+    team_id: str,
+    channel_id: str,
+    task_id: str,
+    sub_id: str,
+    text: str,
+) -> None:
+    task, sub = _own_subtask(rt, team_id, channel_id, task_id, sub_id)
+    if sub.get("status") not in {"acked", "in_progress", "blocked"}:
+        raise OpsError("先 task ack 确认接到，再报进度")
+    if not text.strip():
+        raise OpsError("请写上进度")
+    now = rt.clock()
+    body = f"{text.strip()}\n{protocol_footer(kind='progress', task=task_id, sub=sub_id)}"
+    _post_task_message(
+        rt,
+        team_id,
+        channel_id,
+        task.get("root_id") or task_id,
+        body,
+        [],
+        now,
+        kind="progress",
+        count_pingpong=False,
+        allow_overflow=False,
+    )
+    sub = _refresh_sub(rt, team_id, channel_id, task_id, sub_id)
+    sub["status"] = "in_progress"
+    sub["last_progress"] = text.strip()
+    sub["last_progress_at"] = now.isoformat()
+    sub["blocked_reason"] = ""
+    sub["blocked_need"] = ""
+    rt.state.put_task(team_id, channel_id, rt.state.get_task(team_id, channel_id, task_id))
+    rt.state.save()
+
+
+def task_blocked(
+    rt: Runtime,
+    team_id: str,
+    channel_id: str,
+    task_id: str,
+    sub_id: str,
+    reason: str,
+    need: str,
+    people: list[dict[str, Any]] | None = None,
+    *,
+    as_new: bool = False,
+) -> None:
+    task, sub = _own_subtask(rt, team_id, channel_id, task_id, sub_id)
+    if sub.get("status") not in _ACTIVE:
+        raise OpsError("这个子任务现在不能标成阻塞")
+    if not reason.strip() or not need.strip():
+        raise OpsError("请写上卡在哪里、需要什么")
+    leader = _leader_person(rt, team_id, channel_id)
+    targets = [_public_person(leader)]
+    for person in people or []:
+        if str(person.get("id") or "") and str(person.get("id")) != str(leader.get("id")):
+            targets.append(person)
+    now = rt.clock()
+    body = f"{reason.strip()}\n需要：{need.strip()}\n{protocol_footer(kind='blocked', task=task_id, sub=sub_id)}"
+    _post_task_message(
+        rt,
+        team_id,
+        channel_id,
+        task.get("root_id") or task_id,
+        body,
+        targets,
+        now,
+        kind="blocked",
+        as_new=as_new,
+    )
+    sub = _refresh_sub(rt, team_id, channel_id, task_id, sub_id)
+    sub["status"] = "blocked"
+    sub["blocked_reason"] = reason.strip()
+    sub["blocked_need"] = need.strip()
+    sub["blocked_notified"] = False
+    rt.state.put_task(team_id, channel_id, rt.state.get_task(team_id, channel_id, task_id))
+    rt.state.save()
+
+
+def task_request(
+    rt: Runtime,
+    team_id: str,
+    channel_id: str,
+    task_id: str,
+    sub_id: str,
+    person: dict[str, Any],
+    text: str,
+) -> None:
+    """Ask another member directly. Opens a new channel message and does not change status."""
+    task, _sub = _own_subtask(rt, team_id, channel_id, task_id, sub_id)
+    if not text.strip():
+        raise OpsError("请写上要对方做什么")
+    if not str(person.get("id") or "").strip():
+        raise OpsError("请用 --to id:名字 指定同事")
+    now = rt.clock()
+    body = f"{text.strip()}\n{protocol_footer(kind='request', task=task_id, sub=sub_id)}"
+    _post_task_message(
+        rt,
+        team_id,
+        channel_id,
+        task.get("root_id") or task_id,
+        body,
+        [person],
+        now,
+        kind="request",
+        as_new=True,
+    )
 
 
 def task_report(
@@ -217,23 +389,32 @@ def task_report(
     task_id: str,
     sub_id: str,
     text: str,
+    *,
+    as_new: bool = False,
 ) -> None:
-    role = _require_role(rt, team_id, channel_id)
-    task = _open_task(rt, team_id, channel_id, task_id)
-    sub = _subtask(task, sub_id)
-    if sub.get("role") and sub.get("role") != role:
-        raise OpsError("这个子任务不是你的 role")
-    if sub.get("assignee_id") != rt.self_id or sub.get("status") != "assigned":
+    task, sub = _own_subtask(rt, team_id, channel_id, task_id, sub_id)
+    if sub.get("status") not in _ACTIVE:
         raise OpsError("只能回报派给自己、且尚未完成的子任务")
     if not text.strip():
         raise OpsError("请写上回报内容")
     leader = _leader_person(rt, team_id, channel_id)
     now = rt.clock()
     body = f"{text.strip()}\n{protocol_footer(kind='report', task=task_id, sub=sub_id)}"
-    _post_task_message(rt, team_id, channel_id, task.get("root_id") or task_id, body, [_public_person(leader)], now)
+    _post_task_message(
+        rt,
+        team_id,
+        channel_id,
+        task.get("root_id") or task_id,
+        body,
+        [_public_person(leader)],
+        now,
+        kind="report",
+        as_new=as_new,
+    )
+    sub = _refresh_sub(rt, team_id, channel_id, task_id, sub_id)
     sub["status"] = "done"
     sub["report"] = text.strip()
-    rt.state.put_task(team_id, channel_id, task)
+    rt.state.put_task(team_id, channel_id, rt.state.get_task(team_id, channel_id, task_id))
     rt.state.save()
 
 
@@ -250,14 +431,23 @@ def task_refuse(
     sub = _subtask(task, sub_id)
     if sub.get("role") and sub.get("role") != role:
         raise OpsError("这个子任务不是你的 role")
-    if sub.get("assignee_id") != rt.self_id or sub.get("status") != "assigned":
+    if sub.get("assignee_id") != rt.self_id or sub.get("status") not in _ACTIVE:
         raise OpsError("只能拒绝派给自己、且尚未完成的子任务")
     if not reason.strip():
         raise OpsError("拒绝时要说明理由")
     leader = _leader_person(rt, team_id, channel_id)
     now = rt.clock()
     body = f"{reason.strip()}\n{protocol_footer(kind='refuse', task=task_id, sub=sub_id)}"
-    _post_task_message(rt, team_id, channel_id, task.get("root_id") or task_id, body, [_public_person(leader)], now)
+    _post_task_message(
+        rt,
+        team_id,
+        channel_id,
+        task.get("root_id") or task_id,
+        body,
+        [_public_person(leader)],
+        now,
+        kind="refuse",
+    )
     sub["status"] = "refused"
     sub["refuse_reason"] = reason.strip()
     rt.state.put_task(team_id, channel_id, task)
@@ -284,10 +474,27 @@ def task_review(
         raise OpsError("任务已关闭")
     now = rt.clock()
     body = f"{text.strip()}\n{protocol_footer(kind='review', task=task_id, sub=sub_id)}"
-    _post_task_message(rt, team_id, channel_id, root_id, body, [_public_person(leader)], now)
+    _post_task_message(
+        rt,
+        team_id,
+        channel_id,
+        root_id,
+        body,
+        [_public_person(leader)],
+        now,
+        kind="review",
+    )
 
 
-def task_deliver(rt: Runtime, team_id: str, channel_id: str, task_id: str, text: str) -> None:
+def task_deliver(
+    rt: Runtime,
+    team_id: str,
+    channel_id: str,
+    task_id: str,
+    text: str,
+    *,
+    as_new: bool = False,
+) -> None:
     _require_leader(rt, team_id, channel_id)
     task = _open_task(rt, team_id, channel_id, task_id)
     if not text.strip():
@@ -303,9 +510,26 @@ def task_deliver(rt: Runtime, team_id: str, channel_id: str, task_id: str, text:
         "displayName": task.get("requester_name") or requester,
         "userIdentityType": "aadUser",
     }
-    _post_task_message(rt, team_id, channel_id, task.get("root_id") or task_id, text.strip(), [person], now)
-    task["delivered"] = True
-    rt.state.put_task(team_id, channel_id, task)
+    root_id = task.get("root_id") or task_id
+    thread = rt.state.thread(team_id, channel_id, root_id, now)
+    if thread.get("locked"):
+        raise OpsError("线程已关闭，不能交付")
+    _ensure_channel_room(rt, team_id, channel_id, now)
+    if as_new:
+        _graph_new(rt, team_id, channel_id, text.strip(), [person], f"来源线程 {root_id}")
+        _mark_channel(rt, team_id, channel_id, now)
+        fresh = rt.state.thread(team_id, channel_id, root_id, now)
+        if not fresh.get("locked") and int(fresh.get("reply_count") or 0) < rt.settings.guard.max_replies_per_thread:
+            _graph_reply(rt, team_id, channel_id, root_id, "结果已另发一条频道消息。", [])
+            record_reply(fresh, "channel", now, count_pingpong=False, kind="reply")
+            _mark_channel(rt, team_id, channel_id, now)
+    else:
+        _post_task_message(rt, team_id, channel_id, root_id, text.strip(), [person], now, kind="deliver")
+    stored = rt.state.get_task(team_id, channel_id, task_id)
+    if stored is None:
+        raise OpsError("没有这个任务")
+    stored["delivered"] = True
+    rt.state.put_task(team_id, channel_id, stored)
     rt.state.save()
 
 
@@ -344,6 +568,8 @@ def send(
         raise OpsError("请写上要发送的内容")
     _reject_human_targets(rt, team_id, channel_id, people)
     now = rt.clock()
+    _ensure_channel_room(rt, team_id, channel_id, now)
+    mentioned = bool(people)
     if mode == "reply":
         if not root_id:
             raise OpsError("回复需要 --reply 根消息 id")
@@ -352,18 +578,32 @@ def send(
         thread = rt.state.thread(team_id, channel_id, root_id, now)
         choose_delivery("reply", thread, rt.settings.guard)
         peer = str(people[0]["id"]) if people else "channel"
-        decision = evaluate(thread, peer, now, rt.settings.guard)
+        decision = evaluate(thread, peer, now, rt.settings.guard, kind="reply", count_pingpong=mentioned)
         if not decision.allow:
             if decision.send_notice:
                 _send_notice(rt, team_id, channel_id, root_id, thread, decision.reason)
             raise OpsError("已达到回复上限，请改用 send --new，并写上来源线程")
         _graph_reply(rt, team_id, channel_id, root_id, text.strip(), people)
-        record_reply(thread, peer, now)
+        record_reply(thread, peer, now, count_pingpong=mentioned, kind="reply")
+        _mark_channel(rt, team_id, channel_id, now)
         rt.state.save()
         return "reply"
     choose_delivery("new", None, rt.settings.guard)
+    if mentioned and root_id and pingpong_over_limit(rt.state.thread(team_id, channel_id, root_id, now), str(people[0]["id"]), "reply", now, rt.settings.guard):
+        raise OpsError("这类消息太密，请过一会儿再发")
     suffix = f"来源线程 {source}" if source else ""
     _graph_new(rt, team_id, channel_id, text.strip(), people, suffix)
+    if mentioned and root_id:
+        record_reply(
+            rt.state.thread(team_id, channel_id, root_id, now),
+            str(people[0]["id"]),
+            now,
+            count_pingpong=True,
+            kind="reply",
+            count_thread=False,
+        )
+    _mark_channel(rt, team_id, channel_id, now)
+    rt.state.save()
     return "new"
 
 
@@ -560,6 +800,54 @@ def _reject_human_targets(rt: Runtime, team_id: str, channel_id: str, people: li
         raise OpsError("只有组长的 task deliver 可以 @ 下单人")
 
 
+def _own_subtask(
+    rt: Runtime,
+    team_id: str,
+    channel_id: str,
+    task_id: str,
+    sub_id: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    role = _require_role(rt, team_id, channel_id)
+    task = _open_task(rt, team_id, channel_id, task_id)
+    sub = _subtask(task, sub_id)
+    if sub.get("role") and sub.get("role") != role and role != "leader":
+        raise OpsError("这个子任务不是你的 role")
+    if sub.get("assignee_id") != rt.self_id:
+        raise OpsError("这不是派给你的子任务")
+    return task, sub
+
+
+def _refresh_sub(rt: Runtime, team_id: str, channel_id: str, task_id: str, sub_id: str) -> dict[str, Any]:
+    task = rt.state.get_task(team_id, channel_id, task_id)
+    if task is None:
+        raise OpsError("没有这个任务")
+    return _subtask(task, sub_id)
+
+
+def _ensure_channel_room(rt: Runtime, team_id: str, channel_id: str, now: datetime) -> None:
+    node = rt.state.channel(team_id, channel_id)
+    stamps = node.get("outbound") if isinstance(node.get("outbound"), list) else []
+    if channel_over_limit(stamps, now, rt.settings.guard):
+        raise OpsError("这个频道里消息太密，请过一会儿再发")
+
+
+def _mark_channel(rt: Runtime, team_id: str, channel_id: str, now: datetime) -> None:
+    node = rt.state.channel(team_id, channel_id)
+    stamps = node.get("outbound")
+    if not isinstance(stamps, list):
+        stamps = []
+        node["outbound"] = stamps
+    stamps.append(now.isoformat())
+    window = int(getattr(rt.settings.guard, "pingpong_window_seconds", 0) or 0)
+    if window > 0 and len(stamps) > 80:
+        kept = []
+        for item in stamps:
+            when = parse_dt(item if isinstance(item, str) else None)
+            if when is not None and (now - when).total_seconds() <= window:
+                kept.append(item)
+        node["outbound"] = kept
+
+
 def _post_task_message(
     rt: Runtime,
     team_id: str,
@@ -568,6 +856,11 @@ def _post_task_message(
     text: str,
     people: list[dict[str, Any]],
     now: datetime,
+    *,
+    kind: str = "reply",
+    count_pingpong: bool = True,
+    as_new: bool = False,
+    allow_overflow: bool = True,
 ) -> str:
     if _task_closed(rt, team_id, channel_id, root_id):
         raise OpsError("任务已关闭，不会再回复这条线程")
@@ -575,17 +868,29 @@ def _post_task_message(
     if thread.get("locked"):
         raise OpsError("线程已关闭，不会再回复这条线程")
     limits = rt.settings.guard
-    if int(thread.get("reply_count") or 0) >= limits.max_replies_per_thread:
-        _graph_new(rt, team_id, channel_id, text, people, f"来源线程 {root_id}")
-        return "new"
     peer = str(people[0]["id"]) if people else "channel"
-    decision = evaluate(thread, peer, now, limits)
+    track_pair = count_pingpong and bool(people)
+    _ensure_channel_room(rt, team_id, channel_id, now)
+    full = int(thread.get("reply_count") or 0) >= limits.max_replies_per_thread
+    if as_new or (full and allow_overflow):
+        if track_pair and pingpong_over_limit(thread, peer, kind, now, limits):
+            raise OpsError("这类消息太密，请过一会儿再发")
+        _graph_new(rt, team_id, channel_id, text, people, f"来源线程 {root_id}")
+        if track_pair:
+            record_reply(thread, peer, now, count_pingpong=True, kind=kind, count_thread=False)
+        _mark_channel(rt, team_id, channel_id, now)
+        rt.state.save()
+        return "new"
+    if full:
+        raise OpsError("已达到回复上限，请改用新开一条频道消息，并写上来源线程")
+    decision = evaluate(thread, peer, now, limits, kind=kind, count_pingpong=track_pair)
     if not decision.allow:
         if decision.send_notice:
             _send_notice(rt, team_id, channel_id, root_id, thread, decision.reason)
-        raise OpsError("已达到回复上限，请改用 send --new，并写上来源线程")
+        raise OpsError("已达到回复上限，请改用新开一条频道消息，并写上来源线程")
     _graph_reply(rt, team_id, channel_id, root_id, text, people)
-    record_reply(thread, peer, now)
+    record_reply(thread, peer, now, count_pingpong=track_pair, kind=kind)
+    _mark_channel(rt, team_id, channel_id, now)
     rt.state.save()
     return "reply"
 
