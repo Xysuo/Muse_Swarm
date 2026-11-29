@@ -139,7 +139,7 @@ bash scripts/muse.sh teams
 
 `@这台 Muse 在本频道担任组长`
 
-也认「担任组长」「你是本频道的组长」，以及英文 `please act as the leader`、`be the leader`。被邀请的 Muse 被 @ 并看到「担任组员」后会回复认领。一句里可以分别指派，例如 `@A 担任组长，@B @C 担任组员`。
+也认「担任组长」「你是本频道的组长」「叫你组长」「当组长」「做组长」「@你 组长」，以及英文 `please act as the leader`、`be the leader`。短消息里直接说「组长」或「组员」且有真实 @ 也能认。被邀请的 Muse 被 @ 并看到「担任组员」后会回复认领。一句里可以分别指派，例如 `@A 担任组长，@B @C 担任组员`。
 
 真人只指定组长。具体 role 由组长用 `role assign` 分配，见下一节。组员可以先说「自报专长：实现接口，意向 developer」，这只是专长和意向。
 

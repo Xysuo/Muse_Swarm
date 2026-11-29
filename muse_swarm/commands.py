@@ -17,15 +17,20 @@ ASSIGN_MEMBER = "assign_member"
 ANNOUNCE_MEMBER = "announce_member"
 NONE = "none"
 
-# Only a fixed phrase may sit between the verb and the role word.
+# Fixed formal phrases, plus common loose spoken forms.
+# Loose forms still require a Graph @ mention to bind a target (see _leader_targets).
 _GAP = r"(?:本频道的|本频道|的)?"
 _ASSIGN = re.compile(
     r"(?:"
     r"(?:请)?你是"
-    r"|(?:请)?(?:你)?(?:担任|任命为|作为)"
+    r"|(?:请)?(?:你)?(?:担任|任命为|作为|当|做|当上|做成)"
     r"|任命(?:[^，。；;\n]{0,24}?)?为"
+    r"|叫(?:[^，。；;\n]{0,16}?)?"
+    r"|(?:是|为)"
     r")" + _GAP + r"(组长|组员)"
 )
+# Short messages that just name a role next to an @, e.g. "@Muse1 组长".
+_LOOSE_ROLE = re.compile(r"(?:^|[\s，,。；;：:])(组长|组员)(?:[\s，,。；;：:]|$)")
 _ANNOUNCE_MEMBER = re.compile(r"我(?:已|已经|来|要|将)?(?:认领|担任|接受|是|成为).{0,12}组员")
 _EN_LEADER = re.compile(
     r"\b(?:(?:please|kindly)\s+)?(?:act|serve)\s+as(?:\s+the|\s+a)?\s+leader\b"
@@ -118,6 +123,13 @@ def _hits(marked: str) -> list[tuple[int, int, str]]:
             continue
         role = ASSIGN_LEADER if match.group(1) == "组长" else ASSIGN_MEMBER
         found.append((match.start(), match.end(), role))
+    # Fallback: short plain "组长"/"组员" near a mention marker.
+    if not found:
+        for match in _LOOSE_ROLE.finditer(marked):
+            if _negated(marked, match.start()) or _first_person(marked, match.start()):
+                continue
+            role = ASSIGN_LEADER if match.group(1) == "组长" else ASSIGN_MEMBER
+            found.append((match.start(), match.end(), role))
     return found
 
 

@@ -639,6 +639,11 @@ class Handler:
         if self._role_assign_allowed(sender, team_id, channel_id):
             return "allow"
         node = self.state.channel(team_id, channel_id)
+        # Accept assignments from someone already recorded as leader in the roster,
+        # even if the formal designation phrase was missed.
+        for person in self.state.roster_of(team_id, channel_id):
+            if person.get("id") == sender["id"] and person.get("role") == "leader":
+                return "allow"
         if not node.get("designated_leader_id"):
             return "defer"
         return "deny"

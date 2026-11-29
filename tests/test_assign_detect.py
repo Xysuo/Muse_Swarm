@@ -185,3 +185,21 @@ def test_unmentioned_root_replies_are_scanned_when_last_modified_stays(tmp_path)
     assert task["subtasks"][0]["assignee_id"] == MEMBER
     kinds = [item["kind"] for item in Inbox(inbox_dir_for(state.path)).list_events()]
     assert "assignment" in kinds
+
+
+def test_loose_leader_phrases_are_recognized():
+    from muse_swarm.commands import intent_for_user, ASSIGN_LEADER, ASSIGN_MEMBER
+
+    # Formal still works
+    assert intent_for_user("担任组长", "").kind == ASSIGN_LEADER
+    # Loose spoken forms
+    assert intent_for_user("叫你组长", "").kind == ASSIGN_LEADER
+    assert intent_for_user("你当组长", "").kind == ASSIGN_LEADER
+    assert intent_for_user("做组长", "").kind == ASSIGN_LEADER
+    assert intent_for_user("当上组长", "").kind == ASSIGN_LEADER
+    # Short role word
+    assert intent_for_user("组长", "").kind == ASSIGN_LEADER
+    # Member forms
+    assert intent_for_user("担任组员", "").kind == ASSIGN_MEMBER
+    assert intent_for_user("叫你组员", "").kind == ASSIGN_MEMBER
+    assert intent_for_user("组员", "").kind == ASSIGN_MEMBER
