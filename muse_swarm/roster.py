@@ -68,6 +68,27 @@ def is_review_role(role: str | None) -> bool:
     return bool(role) and role in REVIEW_ROLES
 
 
+def parse_specialty_report(text: str) -> tuple[str, str] | None:
+    """A member's own specialty or wished role. It does not grant an official role.
+
+    Example: 「自报专长：实现接口，意向 developer」.
+    """
+    plain = html_to_text(text)
+    if "自报专长" not in plain:
+        return None
+    specialty = ""
+    intent = ""
+    spec = re.search(r"自报专长\s*[:：]\s*([^，,]+)", plain)
+    if spec:
+        specialty = spec.group(1).strip()
+    wished = re.search(r"意向\s*[:：]?\s*([^\s。，,]+)", plain)
+    if wished:
+        intent = normalize_role(wished.group(1))
+    if not specialty and not intent:
+        return None
+    return specialty, intent
+
+
 def parse_role_claim(text: str) -> RoleClaim | None:
     """Return a role claim, or None when the text is not a claim.
 

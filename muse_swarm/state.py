@@ -273,8 +273,53 @@ class StateStore:
                 "displayName": display_name or user_id,
                 "role": role,
                 "specialty": specialty or "",
+                "intent": "",
             }
         )
+
+    def note_intent(
+        self,
+        team_id: str,
+        channel_id: str,
+        user_id: str,
+        display_name: str,
+        intent: str = "",
+        specialty: str = "",
+    ) -> None:
+        """Record a wished role or specialty without changing the official role."""
+        node = self.channel(team_id, channel_id)
+        roster = node.setdefault("roster", [])
+        for person in roster:
+            if person.get("id") == user_id:
+                if display_name:
+                    person["displayName"] = display_name
+                if intent:
+                    person["intent"] = intent
+                if specialty:
+                    person["specialty"] = specialty
+                return
+        roster.append(
+            {
+                "id": user_id,
+                "displayName": display_name or user_id,
+                "role": "",
+                "specialty": specialty or "",
+                "intent": intent or "",
+            }
+        )
+
+    def record_designation(
+        self,
+        team_id: str,
+        channel_id: str,
+        leader_id: str,
+        by_id: str,
+        by_name: str,
+    ) -> None:
+        node = self.channel(team_id, channel_id)
+        node["designated_leader_id"] = leader_id
+        node["designated_by_id"] = by_id
+        node["designated_by_name"] = by_name
 
     def roster_of(self, team_id: str, channel_id: str) -> list[dict[str, Any]]:
         team = (self.data.get("channels") or {}).get(team_id) or {}

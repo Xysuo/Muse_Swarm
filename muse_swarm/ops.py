@@ -371,6 +371,44 @@ def format_roster(rt: Runtime, team_id: str, channel_id: str) -> list[dict[str, 
     return rt.state.roster_of(team_id, channel_id)
 
 
+def role_assign(
+    rt: Runtime,
+    team_id: str,
+    channel_id: str,
+    who: str,
+    role: str,
+    specialty: str = "",
+) -> dict[str, Any]:
+    """Leader posts a structured @ that sets one member's official role.
+
+    The leader Muse chooses the role. This function only checks that the caller
+    is the leader and refuses to hand out leader itself.
+    """
+    _require_leader(rt, team_id, channel_id)
+    official = normalize_role(role)
+    if not official:
+        raise OpsError("请指定 role")
+    if official == "leader":
+        raise OpsError("组长只能由真人指定，不能分配 leader")
+    person = _resolve_person(rt, team_id, channel_id, who)
+    footer = protocol_footer(kind="role", user=str(person.get("id") or ""), role=official, leader=rt.self_id)
+    text = f"分配角色 {official}"
+    if specialty.strip():
+        text += f"。专长：{specialty.strip()}"
+    text = f"{text}\n{footer}"
+    _graph_new(rt, team_id, channel_id, text, [_public_person(person)], "")
+    rt.state.upsert_roster(
+        team_id,
+        channel_id,
+        str(person.get("id") or ""),
+        str(person.get("displayName") or person.get("id") or ""),
+        official,
+        specialty.strip(),
+    )
+    rt.state.save()
+    return {"id": person.get("id"), "role": official, "specialty": specialty.strip()}
+
+
 def _require_role(rt: Runtime, team_id: str, channel_id: str) -> str:
     role = rt.state.role_of(team_id, channel_id)
     if not role:
@@ -423,6 +461,31 @@ def _person(rt: Runtime, team_id: str, channel_id: str, user_id: str) -> dict[st
         if person.get("id") == user_id:
             return person
     raise OpsError("名册里没有这个 Muse")
+
+
+def _resolve_person(rt: Runtime, team_id: str, channel_id: str, who: str) -> dict[str, Any]:
+    token = (who or "").strip()
+    if not token:
+        raise OpsError("请指定用户 id 或显示名")
+    found: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    members = rt.state.channel(team_id, channel_id).get("members") or []
+    for person in list(rt.state.roster_of(team_id, channel_id)) + list(members):
+        if not isinstance(person, dict):
+            continue
+        user_id = str(person.get("id") or "")
+        if not user_id or user_id in seen:
+            continue
+        if user_id == token or str(person.get("displayName") or "") == token:
+            seen.add(user_id)
+            found.append(person)
+    if len(found) > 1:
+        raise OpsError("显示名对应了多个用户，请改用用户 id")
+    if len(found) == 1:
+        return found[0]
+    if any(char.isspace() for char in token):
+        raise OpsError("名册里没有这个用户")
+    return {"id": token, "displayName": token}
 
 
 def _public_person(person: dict[str, Any]) -> dict[str, str]:

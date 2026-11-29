@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -11,6 +12,8 @@ from muse_swarm.commands import (
     ASSIGN_LEADER,
     ASSIGN_MEMBER,
     KeywordCommandParser,
+    intent_for_user,
+    role_bindings,
 )
 from muse_swarm.config import GuardSettings
 from muse_swarm.graph import ClientError, GraphAuthError, RateLimitError, ServerError, TransientError
@@ -19,7 +22,7 @@ from muse_swarm.inbox import Inbox, inbox_dir_for
 from muse_swarm.logging_setup import get_logger
 from muse_swarm.mentions import build_mention_message, html_to_text, mentions_user, sender_of
 from muse_swarm.protocol import parse_footer, strip_footer
-from muse_swarm.roster import parse_role_claim
+from muse_swarm.roster import normalize_role, parse_role_claim, parse_specialty_report
 from muse_swarm.state import StateStore
 
 logger = get_logger()
@@ -62,6 +65,8 @@ class Handler:
         if not message_id or self.state.is_processed(message_id):
             return "duplicate"
         result = self._handle(message, team_id, channel_id, now)
+        if result == "deferred_role":
+            return result
         created = message.get("createdDateTime") or None
         self.state.mark_processed(message_id, created)
         self.state.save()
@@ -122,26 +127,42 @@ class Handler:
         )
 
         observed_claim = False
+        if self._observe_leader_designation(team_id, channel_id, sender, text, mentions, claim):
+            if not mentioned:
+                return "observed_leader"
+
+        role_order = self._observe_role_order(
+            message, team_id, channel_id, root_id, sender, text, mentions, claim, now
+        )
+        if role_order:
+            return role_order
+
         if claim is not None and claim.kind == "self":
-            self.state.upsert_roster(
+            self._observe_self_claim(team_id, channel_id, root_id, sender, claim, message)
+            observed_claim = True
+
+        report = parse_specialty_report(text)
+        if report is not None:
+            specialty, intent = report
+            self.state.note_intent(
                 team_id,
                 channel_id,
                 sender["id"],
                 sender["displayName"],
-                claim.role,
-                claim.specialty,
+                intent,
+                specialty,
             )
-            self._enqueue(
-                kind="claim",
-                message=message,
-                team_id=team_id,
-                channel_id=channel_id,
-                root_id=root_id,
-                sender=sender,
-                text=text,
-                task_id=root_id,
+            self.state.save()
+            self._prompt_leader(
+                team_id,
+                channel_id,
+                root_id,
+                f"specialty-{message.get('id')}",
+                f"{sender['displayName']} 自报专长：{specialty or intent}，请给组员分配 role",
+                sender,
             )
-            observed_claim = True
+            if not mentioned and claim is None:
+                return "observed_specialty"
 
         if intent.kind == ANNOUNCE_MEMBER and self.state.role_of(team_id, channel_id) == "leader":
             status = self.state.member_status(team_id, channel_id, sender["id"])
@@ -157,6 +178,14 @@ class Handler:
             thread = self.state.thread(team_id, channel_id, root_id, now)
             thread["last_activity"] = now.isoformat()
             self.state.save()
+            self._prompt_leader(
+                team_id,
+                channel_id,
+                root_id,
+                f"join-{message.get('id')}",
+                f"新组员 {sender['displayName']} 已加入，请给组员分配 role",
+                sender,
+            )
             return "recorded_member"
 
         if not mentioned:
@@ -250,8 +279,23 @@ class Handler:
             now=now,
         )
         self._note_self_role(team_id, channel_id, "leader")
+        self.state.record_designation(
+            team_id,
+            channel_id,
+            self.self_id,
+            sender["id"],
+            sender["displayName"],
+        )
         self._remember_requester(thread, sender)
         self.state.save()
+        self._prompt_leader(
+            team_id,
+            channel_id,
+            root_id,
+            f"roles-{root_id}",
+            "请给组员分配 role",
+            sender,
+        )
         try:
             members = self.graph.list_members(team_id, channel_id)
             fetch_failed = False
@@ -411,6 +455,260 @@ class Handler:
             return False
         return True
 
+    def _observe_leader_designation(
+        self,
+        team_id: str,
+        channel_id: str,
+        sender: dict[str, str],
+        text: str,
+        mentions: list[Any],
+        claim: Any,
+    ) -> bool:
+        """Remember who the human named as leader. Other VMs learn this from the same message."""
+        targets = _leader_targets(text, mentions, claim)
+        if not targets:
+            return False
+        if not self._leader_allowed(sender, team_id, channel_id):
+            return False
+        leader_id, _leader_name = targets[0]
+        self.state.record_designation(
+            team_id,
+            channel_id,
+            leader_id,
+            sender["id"],
+            sender["displayName"],
+        )
+        for user_id, name in targets:
+            self.state.upsert_roster(team_id, channel_id, user_id, name, "leader")
+        self.state.save()
+        return True
+
+    def _observe_role_order(
+        self,
+        message: dict[str, Any],
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        sender: dict[str, str],
+        text: str,
+        mentions: list[Any],
+        claim: Any,
+        now: datetime,
+    ) -> str:
+        footer = parse_footer(text)
+        if footer.get("kind") == "role":
+            return self._apply_role_message(
+                team_id, channel_id, root_id, sender, text, mentions, footer, now
+            )
+        if claim is None or claim.kind != "order" or claim.role in {"leader", "member"}:
+            return ""
+        decision = self._role_sender_status(sender, team_id, channel_id)
+        if decision == "defer":
+            logger.info("角色分配先记下，等组长确定后再看 sender=%s", sender["id"])
+            return "deferred_role"
+        if decision != "allow":
+            logger.warning("忽略非授权的角色分配 sender=%s role=%s", sender["id"], claim.role)
+            if mentions_user(message, self.self_id):
+                return "ignored_role_order"
+            return ""
+        people = _mentioned_people(mentions)
+        if not people:
+            return ""
+        self_targeted = False
+        for user_id, name in people:
+            self.state.upsert_roster(team_id, channel_id, user_id, name, claim.role, claim.specialty)
+            if user_id == self.self_id:
+                self.state.set_role(team_id, channel_id, claim.role, now=now)
+                self_targeted = True
+        self.state.save()
+        if not self_targeted:
+            return "observed_role"
+        thread = self.state.thread(team_id, channel_id, root_id, now)
+        ack = f"我已认领本频道 {claim.role}。"
+        if claim.specialty:
+            ack += f"专长：{claim.specialty}"
+        html, built = build_mention_message(ack, [])
+        self._reply(team_id, channel_id, root_id, thread, sender["id"], now, html, built)
+        return "claimed_role"
+
+    def _apply_role_message(
+        self,
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        sender: dict[str, str],
+        text: str,
+        mentions: list[Any],
+        footer: dict[str, str],
+        now: datetime,
+    ) -> str:
+        role = normalize_role(footer.get("role") or "")
+        user_id = footer.get("user") or ""
+        if role == "leader":
+            logger.warning("拒绝分配 leader sender=%s", sender["id"])
+            return "rejected_assign_leader"
+        if not role or not user_id:
+            logger.warning("忽略无法识别的角色分配 sender=%s", sender["id"])
+            return "ignored_role_order"
+        decision = self._role_sender_status(sender, team_id, channel_id)
+        if decision == "defer":
+            logger.info("角色分配先记下，等组长确定后再看 sender=%s", sender["id"])
+            return "deferred_role"
+        if decision != "allow":
+            logger.warning("忽略非授权的角色分配 sender=%s role=%s", sender["id"], role)
+            return "ignored_role_order"
+        named = {uid: name for uid, name in _mentioned_people(mentions)}
+        specialty = _trailing_specialty(text)
+        self.state.upsert_roster(
+            team_id,
+            channel_id,
+            user_id,
+            named.get(user_id, user_id),
+            role,
+            specialty,
+        )
+        if user_id != self.self_id:
+            self.state.save()
+            return "observed_role"
+        self.state.set_role(team_id, channel_id, role, now=now)
+        self.state.save()
+        thread = self.state.thread(team_id, channel_id, root_id, now)
+        ack = f"我已认领本频道 {role}。"
+        if specialty:
+            ack += f"专长：{specialty}"
+        html, built = build_mention_message(ack, [])
+        self._reply(team_id, channel_id, root_id, thread, sender["id"], now, html, built)
+        return "claimed_role"
+
+    def _role_sender_status(self, sender: dict[str, str], team_id: str, channel_id: str) -> str:
+        if self._role_assign_allowed(sender, team_id, channel_id):
+            return "allow"
+        node = self.state.channel(team_id, channel_id)
+        if not node.get("designated_leader_id"):
+            return "defer"
+        return "deny"
+
+    def _role_assign_allowed(self, sender: dict[str, str], team_id: str, channel_id: str) -> bool:
+        sender_id = sender["id"]
+        owners = set(self.owners)
+        specific = self.channel_owners.get((team_id, channel_id))
+        if specific:
+            owners = set(specific)
+        if owners and sender_id in owners:
+            return True
+        node = self.state.channel(team_id, channel_id)
+        if not owners:
+            designated_by = str(node.get("designated_by_id") or "")
+            if designated_by and sender_id == designated_by:
+                return True
+        for person in self.state.roster_of(team_id, channel_id):
+            if person.get("id") == sender_id and person.get("role") == "leader":
+                return True
+        return False
+
+    def _observe_self_claim(
+        self,
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        sender: dict[str, str],
+        claim: Any,
+        message: dict[str, Any],
+    ) -> None:
+        if claim.role == "leader":
+            designated = str(self.state.channel(team_id, channel_id).get("designated_leader_id") or "")
+            if sender["id"] != designated:
+                logger.info("忽略未经真人指定的组长自认领 id=%s", sender["id"])
+            else:
+                self.state.upsert_roster(
+                    team_id,
+                    channel_id,
+                    sender["id"],
+                    sender["displayName"],
+                    "leader",
+                    claim.specialty,
+                )
+        elif claim.role == "member":
+            current = _roster_role(self.state, team_id, channel_id, sender["id"])
+            if current not in ("", "member"):
+                self.state.note_intent(
+                    team_id,
+                    channel_id,
+                    sender["id"],
+                    sender["displayName"],
+                    "",
+                    claim.specialty,
+                )
+            else:
+                self.state.upsert_roster(
+                    team_id,
+                    channel_id,
+                    sender["id"],
+                    sender["displayName"],
+                    "member",
+                    claim.specialty,
+                )
+            self._prompt_leader(
+                team_id,
+                channel_id,
+                root_id,
+                f"join-{message.get('id')}",
+                f"新组员 {sender['displayName']} 已加入，请给组员分配 role",
+                sender,
+            )
+        else:
+            current = _roster_role(self.state, team_id, channel_id, sender["id"])
+            self.state.note_intent(
+                team_id,
+                channel_id,
+                sender["id"],
+                sender["displayName"],
+                claim.role,
+                claim.specialty,
+            )
+            if current != claim.role:
+                self._prompt_leader(
+                    team_id,
+                    channel_id,
+                    root_id,
+                    f"intent-{message.get('id')}",
+                    f"{sender['displayName']} 自报专长：{claim.specialty or claim.role}，请给组员分配 role",
+                    sender,
+                )
+        self._enqueue(
+            kind="claim",
+            message=message,
+            team_id=team_id,
+            channel_id=channel_id,
+            root_id=root_id,
+            sender=sender,
+            text=((message.get("body") or {}).get("content")) or "",
+            task_id=root_id,
+        )
+        self.state.save()
+
+    def _prompt_leader(
+        self,
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        event_id: str,
+        text: str,
+        sender: dict[str, str],
+    ) -> None:
+        if self.state.role_of(team_id, channel_id) != "leader":
+            return
+        self._enqueue(
+            kind="assign_roles",
+            message={"id": event_id},
+            team_id=team_id,
+            channel_id=channel_id,
+            root_id=root_id,
+            sender=sender,
+            text=text,
+            task_id=root_id,
+        )
+
     def _claim_ordered_role(
         self,
         team_id: str,
@@ -430,15 +728,8 @@ class Handler:
             return self._claim_leader(team_id, channel_id, root_id, thread, sender, now)
         if role == "member":
             return self._claim_member(team_id, channel_id, root_id, thread, sender, now)
-        self.state.set_role(team_id, channel_id, role, now=now)
-        self._note_self_role(team_id, channel_id, role, specialty)
-        self.state.save()
-        ack = f"我已认领本频道 {role}。"
-        if specialty:
-            ack += f"专长：{specialty}"
-        html, mentions = build_mention_message(ack, [])
-        self._reply(team_id, channel_id, root_id, thread, sender["id"], now, html, mentions)
-        return "claimed_role"
+        logger.warning("忽略非授权的角色分配 sender=%s role=%s", sender["id"], role)
+        return "ignored_role_order"
 
     def _note_self_role(self, team_id: str, channel_id: str, role: str, specialty: str = "") -> None:
         name = str(self.state.data.get("self_name") or self.self_id)
@@ -570,3 +861,57 @@ class Handler:
 
 def _chunks(items: list[Any], size: int) -> list[list[Any]]:
     return [items[index : index + size] for index in range(0, len(items), size)]
+
+
+def _mentioned_people(mentions: list[Any]) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for item in mentions or []:
+        if not isinstance(item, dict):
+            continue
+        user = (item.get("mentioned") or {}).get("user") or {}
+        user_id = str(user.get("id") or "")
+        if not user_id or user_id in seen:
+            continue
+        seen.add(user_id)
+        found.append((user_id, str(user.get("displayName") or user_id)))
+    return found
+
+
+def _leader_targets(text: str, mentions: list[Any], claim: Any) -> list[tuple[str, str]]:
+    """Leader targets come only from Graph mentions, never from a typed @name."""
+    named = {user_id: name for user_id, name in _mentioned_people(mentions)}
+    if not named:
+        return []
+    found: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for role, users in role_bindings(text, mentions):
+        if role != ASSIGN_LEADER:
+            continue
+        for user_id in users:
+            if not user_id or user_id in seen:
+                continue
+            seen.add(user_id)
+            found.append((user_id, named.get(user_id, user_id)))
+    if found:
+        return found
+    if claim is not None and claim.kind == "order" and claim.role == "leader" and named:
+        return list(named.items())
+    if named and intent_for_user(text, "", mentions).kind == ASSIGN_LEADER:
+        return list(named.items())
+    return []
+
+
+def _roster_role(state: Any, team_id: str, channel_id: str, user_id: str) -> str:
+    for person in state.roster_of(team_id, channel_id):
+        if person.get("id") == user_id:
+            return str(person.get("role") or "")
+    return ""
+
+
+def _trailing_specialty(text: str) -> str:
+    plain = strip_footer(text)
+    match = re.search(r"(?:专长|擅长)\s*[:：]\s*(.+)$", plain)
+    if not match:
+        return ""
+    return match.group(1).strip()

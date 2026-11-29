@@ -16,6 +16,7 @@ from muse_swarm.ops import (
     format_roster,
     parse_sub_spec,
     resolve_channel,
+    role_assign,
     send,
     task_assign,
     task_close,
@@ -185,6 +186,16 @@ def _add_work_parsers(sub: argparse._SubParsersAction) -> None:
     roster = sub.add_parser("roster", help="查看本频道 role 名册")
     _add_channel_flags(roster)
 
+    role = sub.add_parser("role", help="组长查看或分配组员 role")
+    role_sub = role.add_subparsers(dest="role_cmd", required=True)
+    role_list = role_sub.add_parser("list")
+    _add_channel_flags(role_list)
+    role_assign_parser = role_sub.add_parser("assign")
+    _add_channel_flags(role_assign_parser)
+    role_assign_parser.add_argument("who", help="用户 id 或显示名")
+    role_assign_parser.add_argument("role")
+    role_assign_parser.add_argument("--specialty", default="")
+
     task = sub.add_parser("task", help="拆分、派发、回报、交付或关闭任务")
     task_sub = task.add_subparsers(dest="task_cmd", required=True)
     show = task_sub.add_parser("show")
@@ -279,18 +290,26 @@ def _work_command(args: argparse.Namespace) -> int:
             raise OpsError("还不知道本机账号。请先 login 并 start，让守护进程记下自己的 id。")
         team_id, channel_id = resolve_channel(settings, args.team, args.channel)
         graph = None
-        if args.command in {"task", "send"} and not (args.command == "task" and args.task_cmd == "show"):
+        needs_graph = args.command == "send" or (
+            args.command == "task" and args.task_cmd != "show"
+        ) or (args.command == "role" and args.role_cmd == "assign")
+        if needs_graph:
             settings.require_app()
             graph = _graph(settings, Authenticator(settings))
         runtime = Runtime(settings, state, graph, self_id)
         if args.command == "inbox":
             return _inbox_command(runtime, team_id, channel_id, args.ack)
         if args.command == "roster":
-            for person in format_roster(runtime, team_id, channel_id):
-                specialty = person.get("specialty") or ""
-                extra = f" 专长：{specialty}" if specialty else ""
-                print(f"{person.get('id')} {person.get('displayName')} role={person.get('role')}{extra}")
+            _print_roster(runtime, team_id, channel_id)
             return 0
+        if args.command == "role":
+            if args.role_cmd == "list":
+                _print_roster(runtime, team_id, channel_id)
+                return 0
+            if args.role_cmd == "assign":
+                role_assign(runtime, team_id, channel_id, args.who, args.role, args.specialty)
+                print(f"已分配 {args.who} role={args.role}")
+                return 0
         if args.command == "task":
             return _task_command(runtime, team_id, channel_id, args)
         if args.command == "send":
@@ -314,6 +333,16 @@ def _work_command(args: argparse.Namespace) -> int:
         print(str(exc), file=sys.stderr)
         return 1
     return 2
+
+
+def _print_roster(runtime: Runtime, team_id: str, channel_id: str) -> None:
+    for person in format_roster(runtime, team_id, channel_id):
+        specialty = person.get("specialty") or ""
+        intent = person.get("intent") or ""
+        extra = f" 专长：{specialty}" if specialty else ""
+        if intent:
+            extra += f" 意向={intent}"
+        print(f"{person.get('id')} {person.get('displayName')} role={person.get('role') or '-'}{extra}")
 
 
 def _inbox_command(runtime: Runtime, team_id: str, channel_id: str, ack: str) -> int:
