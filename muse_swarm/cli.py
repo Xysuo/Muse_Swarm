@@ -8,7 +8,8 @@ import sys
 from muse_swarm.auth import Authenticator, LoginError, NeedsLogin
 from muse_swarm.config import add_channel, load_settings, remove_channel
 from muse_swarm.graph import GraphClient
-from muse_swarm.handler import Handler
+from muse_swarm.graph import ClientError
+from muse_swarm.handler import Handler, describe_message
 from muse_swarm.instance import InstanceLock
 from muse_swarm.ops import (
     OpsError,
@@ -60,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if result.failures else 0
     if args.command == "channels":
         return _channels_command(args)
-    if args.command in {"inbox", "roster", "task", "send", "role", "resync"}:
+    if args.command in {"inbox", "roster", "task", "send", "role", "resync", "debug-message"}:
         return _work_command(args)
     try:
         if args.command == "login":
@@ -283,6 +284,11 @@ def _add_work_parsers(sub: argparse._SubParsersAction) -> None:
     send_parser.add_argument("--mention", action="append", default=[])
     send_parser.add_argument("--source", default="", help="新消息引用的来源线程 id")
 
+    debug_message = sub.add_parser("debug-message", help="打印一条消息的 mentions、标记和判定，不发消息")
+    _add_channel_flags(debug_message)
+    debug_message.add_argument("message_id")
+    debug_message.add_argument("--thread", default="", help="这条回复所在的根消息 id；不填则把 id 当根消息并带上回复")
+
     resync = sub.add_parser("resync", help="按时间窗口回补频道消息和回复，已处理的不重复写入")
     _add_channel_flags(resync)
     resync.add_argument("--since", default="15m", help="向前回补多久，例如 30m、2h、90s")
@@ -335,7 +341,7 @@ def _work_command(args: argparse.Namespace) -> int:
             raise OpsError("还不知道本机账号。请先 login 并 start，让守护进程记下自己的 id。")
         team_id, channel_id = resolve_channel(settings, args.team, args.channel)
         graph = None
-        needs_graph = args.command in {"send", "resync"} or (
+        needs_graph = args.command in {"send", "resync", "debug-message"} or (
             args.command == "task" and args.task_cmd != "show"
         ) or (args.command == "role" and args.role_cmd == "assign")
         if needs_graph:
@@ -359,6 +365,8 @@ def _work_command(args: argparse.Namespace) -> int:
             return _task_command(runtime, team_id, channel_id, args)
         if args.command == "resync":
             return _resync_command(runtime, _parse_since(args.since))
+        if args.command == "debug-message":
+            return _debug_message_command(runtime, team_id, channel_id, args.message_id, args.thread)
         if args.command == "send":
             people = _parse_mentions(args.mention)
             mode = "reply" if args.reply else "new"
@@ -416,6 +424,34 @@ def _parse_since(text: str) -> int:
     if seconds <= 0:
         raise OpsError("请用 30m、2h 或 90s 表示回补窗口")
     return seconds
+
+
+def _debug_message_command(
+    runtime: Runtime,
+    team_id: str,
+    channel_id: str,
+    message_id: str,
+    thread_id: str,
+) -> int:
+    graph = runtime.graph
+    self_id = runtime.self_id
+    try:
+        if thread_id:
+            messages = [graph.get_reply(team_id, channel_id, thread_id, message_id)]
+        else:
+            root = graph.get_channel_message(team_id, channel_id, message_id)
+            messages = [root]
+            messages.extend(graph.list_replies(team_id, channel_id, message_id))
+    except ClientError as exc:
+        raise OpsError(f"读不到这条消息：{exc}") from exc
+    except AttributeError as exc:
+        raise OpsError("当前 Graph 客户端不能按 id 读取消息") from exc
+    for item in messages:
+        if not isinstance(item, dict):
+            continue
+        print(describe_message(item, self_id))
+        print("---")
+    return 0
 
 
 def _resync_command(runtime: Runtime, since_seconds: int) -> int:

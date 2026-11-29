@@ -20,7 +20,17 @@ from muse_swarm.graph import ClientError, GraphAuthError, RateLimitError, Server
 from muse_swarm.guard import can_reopen, evaluate, lock_thread, record_notice, record_reply, reopen
 from muse_swarm.inbox import Inbox, inbox_dir_for
 from muse_swarm.logging_setup import get_logger
-from muse_swarm.mentions import build_mention_message, html_to_text, mentions_user, sender_of
+from muse_swarm.graph import ClientError
+from muse_swarm.mentions import (
+    at_tags,
+    build_mention_message,
+    html_to_text,
+    mention_users,
+    mentions_incomplete,
+    mentions_user,
+    same_user,
+    sender_of,
+)
 from muse_swarm.protocol import parse_footer, strip_footer
 from muse_swarm.roster import normalize_role, parse_role_claim, parse_specialty_report
 from muse_swarm.state import StateStore
@@ -113,6 +123,7 @@ class Handler:
         if sender["id"] == self.self_id:
             return "ignored_self"
 
+        message = self._fill_mentions(message, team_id, channel_id)
         root_id = str(message.get("replyToId") or message.get("id"))
         text = ((message.get("body") or {}).get("content")) or ""
         mentions = message.get("mentions") or []
@@ -202,6 +213,21 @@ class Handler:
                 task_id=footer.get("task") or root_id,
             )
             return "queued_peer_request"
+        if footer_kind == "assign" and _assign_is_for(footer, self.self_id, mentioned):
+            accepted = self._mirror_assignment(team_id, channel_id, root_id, footer, now)
+            if accepted and not mentioned:
+                logger.info("凭派单标记 to=%s 接到任务，mentions 里没有本机", footer.get("to") or "")
+            self._enqueue(
+                kind="assignment" if accepted else "wrong_role",
+                message=message,
+                team_id=team_id,
+                channel_id=channel_id,
+                root_id=root_id,
+                sender=sender,
+                text=text,
+                task_id=footer.get("task") or root_id,
+            )
+            return "queued_assignment" if accepted else "rejected_wrong_role"
         if footer_kind in {"ack", "progress", "blocked", "report", "refuse", "review"}:
             if self.state.role_of(team_id, channel_id) == "leader":
                 applied = self._apply_member_update(
@@ -225,6 +251,13 @@ class Handler:
                 return "ignored_marker"
 
         if not mentioned:
+            logger.debug(
+                "跳过消息 id=%s：没 @ 本机，也不是派给本机的派单 footer=%s mentions=%s at=%s",
+                message.get("id"),
+                footer_kind or "-",
+                ",".join(person["id"] for person in mention_users(message)) or "-",
+                ",".join(f"{index}:{label}" for index, label in at_tags(text)) or "-",
+            )
             return "observed_claim" if observed_claim else "ignored_not_mentioned"
 
         thread = self.state.thread(team_id, channel_id, root_id, now)
@@ -267,20 +300,6 @@ class Handler:
             )
             if applied:
                 return f"recorded_{footer_kind}"
-        if footer_kind == "assign":
-            accepted = self._mirror_assignment(team_id, channel_id, root_id, footer, now)
-            self._enqueue(
-                kind="assignment" if accepted else "wrong_role",
-                message=message,
-                team_id=team_id,
-                channel_id=channel_id,
-                root_id=root_id,
-                sender=sender,
-                text=text,
-                task_id=footer.get("task") or root_id,
-            )
-            return "queued_assignment" if accepted else "rejected_wrong_role"
-
         if not message.get("replyToId") and not thread.get("requester_id"):
             self._remember_requester(thread, sender)
         kind = "peer" if any(word in html_to_text(text) for word in ("协助", "接口", "上游")) else "mention"
@@ -877,6 +896,36 @@ class Handler:
             return True
         return False
 
+    def _fill_mentions(
+        self,
+        message: dict[str, Any],
+        team_id: str,
+        channel_id: str,
+    ) -> dict[str, Any]:
+        if not mentions_incomplete(message):
+            return message
+        root_id = str(message.get("replyToId") or "")
+        message_id = str(message.get("id") or "")
+        try:
+            if root_id and hasattr(self.graph, "get_reply"):
+                fetched = self.graph.get_reply(team_id, channel_id, root_id, message_id)
+            elif hasattr(self.graph, "get_channel_message"):
+                fetched = self.graph.get_channel_message(team_id, channel_id, message_id)
+            else:
+                return message
+        except ClientError as exc:
+            logger.debug("单独读取消息失败 id=%s %s", message_id, exc)
+            return message
+        if not isinstance(fetched, dict):
+            return message
+        if fetched.get("mentions"):
+            message["mentions"] = fetched["mentions"]
+        fetched_body = (fetched.get("body") or {}).get("content")
+        if fetched_body:
+            message["body"] = fetched["body"]
+        logger.debug("已按消息 id 补全 mentions id=%s", message_id)
+        return message
+
     def _mirror_assignment(
         self,
         team_id: str,
@@ -924,6 +973,46 @@ class Handler:
     def _remember_requester(thread: dict[str, Any], sender: dict[str, str]) -> None:
         thread["requester_id"] = sender["id"]
         thread["requester_name"] = sender["displayName"]
+
+
+def describe_message(message: dict[str, Any], self_id: str) -> str:
+    """Plain-text diagnosis for one Graph message. Does not print tokens."""
+    text = ((message.get("body") or {}).get("content")) or ""
+    footer = parse_footer(text)
+    mentioned = mentions_user(message, self_id)
+    kind = footer.get("kind") or ""
+    if kind == "assign" and _assign_is_for(footer, self_id, mentioned):
+        decision = "会当作派给本机的派单"
+    elif mentioned:
+        decision = "有 @ 本机"
+    elif kind == "assign":
+        decision = "是派单，但不是派给本机"
+    else:
+        decision = "没 @ 本机，也不是派给本机的派单"
+    sender = sender_of(message) or {}
+    people = mention_users(message)
+    footer_text = " ".join(f"{key}={value}" for key, value in footer.items()) or "-"
+    return "\n".join(
+        [
+            f"id={message.get('id') or '-'}",
+            f"replyTo={message.get('replyToId') or '-'}",
+            f"from={sender.get('id') or '-'} {sender.get('displayName') or ''}".rstrip(),
+            f"created={message.get('createdDateTime') or '-'}",
+            f"lastModified={message.get('lastModifiedDateTime') or '-'}",
+            f"mentions={', '.join(person['id'] + ':' + person['displayName'] for person in people) or '-'}",
+            f"at={', '.join(index + ':' + label for index, label in at_tags(text)) or '-'}",
+            f"footer={footer_text}",
+            f"mentioned={'yes' if mentioned else 'no'}",
+            f"decision={decision}",
+        ]
+    )
+
+
+def _assign_is_for(footer: dict[str, str], self_id: str, mentioned: bool) -> bool:
+    target = footer.get("to") or ""
+    if target:
+        return same_user(target, self_id)
+    return mentioned
 
 
 def _chunks(items: list[Any], size: int) -> list[list[Any]]:

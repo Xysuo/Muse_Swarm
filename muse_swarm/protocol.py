@@ -10,7 +10,7 @@ import re
 
 from muse_swarm.mentions import html_to_text
 
-_FOOTER = re.compile(r"\[\[muse\s+([^\]]+)\]\]")
+_FOOTER = re.compile(r"\[\[\s*muse\b(.*?)\]\]", re.IGNORECASE | re.DOTALL)
 
 
 def protocol_footer(**fields: str) -> str:
@@ -23,8 +23,9 @@ def parse_footer(text: str) -> dict[str, str]:
     match = _FOOTER.search(plain)
     if not match:
         return {}
+    body = re.sub(r"\s*=\s*", "=", match.group(1))
     found: dict[str, str] = {}
-    for part in match.group(1).split():
+    for part in body.split():
         if "=" not in part:
             continue
         key, value = part.split("=", 1)

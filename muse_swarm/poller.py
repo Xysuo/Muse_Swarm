@@ -248,65 +248,27 @@ class Poller:
             raise
         cursor = self.state.reply_cursor(team_id, channel_id)
         baseline = self.state.ignore_before()
-        effective = cursor
         if replay_seconds > 0:
             floor = now - timedelta(seconds=replay_seconds)
-            if cursor is not None:
-                effective = cursor - timedelta(seconds=replay_seconds)
-                if effective < floor:
-                    floor = effective
             if baseline is None or baseline > floor:
                 baseline = floor
-        ordered = sorted(
-            roots,
-            key=lambda root: (
-                _root_time(root) or datetime.min.replace(tzinfo=timezone.utc),
-                str(root.get("id") or ""),
-            ),
-        )
         messages = list(roots)
-        scanned: set[str] = set()
-        scan_count = 0
         failed = False
         covered = cursor
-        for root in ordered:
-            root_id = str(root.get("id") or "")
-            modified = _root_time(root)
-            if not root_id or not _needs_replies(modified, effective, baseline):
-                continue
-            if scan_count >= self.settings.reply_scan_limit:
-                break
-            scan_count += 1
-            scanned.add(root_id)
-            self._pace()
-            try:
-                messages.extend(self.graph.list_replies(team_id, channel_id, root_id))
-            except ClientError as exc:
-                logger.warning("读取回复失败 root=%s %s", root_id, exc, exc_info=True)
-                failed = True
-                break
-            if modified is not None and (covered is None or modified > covered):
-                covered = modified
-        if not failed:
-            recent_added = 0
-            for root_id in self.state.recent_thread_ids(
-                team_id,
-                channel_id,
-                now,
-                self.settings.reply_lookback_hours,
-                limit=self.settings.recent_thread_limit,
-            ):
-                if root_id in scanned or recent_added >= self.settings.recent_thread_limit:
-                    continue
-                recent_added += 1
-                scanned.add(root_id)
-                self._pace()
-                try:
-                    messages.extend(self.graph.list_replies(team_id, channel_id, root_id))
-                except ClientError as exc:
-                    logger.warning("读取回复失败 root=%s %s", root_id, exc, exc_info=True)
-                    failed = True
-                    break
+        scanned = self._scan_replies(
+            team_id,
+            channel_id,
+            roots,
+            messages,
+            now,
+            now - timedelta(seconds=replay_seconds) if replay_seconds > 0 else None,
+        )
+        if scanned is None:
+            failed = True
+        else:
+            for root_id, modified in scanned:
+                if modified is not None and (covered is None or modified > covered):
+                    covered = modified
         pending = select_pending(
             messages,
             processed=self.state.processed_ids(),
@@ -322,12 +284,114 @@ class Poller:
                 handle_failed = True
             else:
                 handled += 1
-        if not failed and not handle_failed and covered is not None:
-            before = self.state.reply_cursor(team_id, channel_id)
-            self.state.set_reply_cursor(team_id, channel_id, covered)
-            if self.state.reply_cursor(team_id, channel_id) != before:
+        if not failed and not handle_failed:
+            dirty = False
+            if covered is not None:
+                before = self.state.reply_cursor(team_id, channel_id)
+                self.state.set_reply_cursor(team_id, channel_id, covered)
+                dirty = self.state.reply_cursor(team_id, channel_id) != before
+            scanned_ids = [root_id for root_id, _modified in (scanned or [])]
+            if self._mark_scans(team_id, channel_id, messages, now, scanned_ids):
+                dirty = True
+            if dirty:
                 self.state.save()
         return handled
+
+    def _scan_replies(
+        self,
+        team_id: str,
+        channel_id: str,
+        roots: list[dict[str, Any]],
+        messages: list[dict[str, Any]],
+        now: datetime,
+        replay_floor: datetime | None,
+    ) -> list[tuple[str, datetime | None]] | None:
+        """Pull replies for roots inside the lookback window.
+
+        A reply does not change the root's lastModifiedDateTime, and a root
+        that never @ mentioned this Muse has no local thread. The window is
+        what makes those replies visible. Graph channel messages/delta is not
+        used: v1.0 does not document it, and the beta command that accepts
+        delegated ChannelMessage.Read.All still says replies must be listed
+        separately and the first sync downloads the whole history.
+
+        Returns the roots whose replies were fetched, or None when a fetch failed.
+        """
+        window = timedelta(hours=int(self.settings.reply_lookback_hours or 24))
+        cutoff = now - window
+        if replay_floor is not None and replay_floor < cutoff:
+            cutoff = replay_floor
+        self.state.prune_watched_roots(team_id, channel_id, cutoff)
+        for root_id in self.state.recent_thread_ids(
+            team_id,
+            channel_id,
+            now,
+            self.settings.reply_lookback_hours,
+            limit=self.settings.recent_thread_limit,
+        ):
+            self.state.note_watched_root(team_id, channel_id, root_id, now)
+        for root in roots:
+            root_id = str(root.get("id") or "")
+            created = parse_dt(root.get("createdDateTime"))
+            if not root_id:
+                continue
+            if created is not None and created < cutoff:
+                logger.debug("跳过过旧根消息 id=%s created=%s", root_id, root.get("createdDateTime"))
+                continue
+            self.state.note_watched_root(team_id, channel_id, root_id, created or now)
+        fetched: list[tuple[str, datetime | None]] = []
+        limit = int(self.settings.reply_scan_limit or 0)
+        for root_id in self.state.watched_scan_order(team_id, channel_id):
+            if limit > 0 and len(fetched) >= limit:
+                logger.debug("本轮回复扫描已达 reply_scan_limit=%s，其余线程下轮再看", limit)
+                break
+            self._pace()
+            try:
+                replies = self.graph.list_replies(team_id, channel_id, root_id)
+            except ClientError as exc:
+                logger.warning("读取回复失败 root=%s %s", root_id, exc, exc_info=True)
+                return None
+            logger.debug("跟踪线程 root=%s 拉取回复 %s 条（不看根消息 lastModifiedDateTime）", root_id, len(replies))
+            messages.extend(replies)
+            fetched.append((root_id, _root_modified(roots, root_id)))
+        return fetched
+
+    def _mark_scans(
+        self,
+        team_id: str,
+        channel_id: str,
+        messages: list[dict[str, Any]],
+        now: datetime,
+        scanned_ids: list[str],
+    ) -> bool:
+        watched = (self.state.channel(team_id, channel_id).get("watched_roots") or {})
+        if not isinstance(watched, dict) or not watched:
+            return False
+        newest: dict[str, tuple[datetime, str]] = {}
+        for item in messages:
+            root_id = str(item.get("replyToId") or "")
+            if not root_id or root_id not in watched:
+                continue
+            if not self.state.is_processed(str(item.get("id") or "")):
+                continue
+            created = parse_dt(item.get("createdDateTime"))
+            if created is None:
+                continue
+            current = newest.get(root_id)
+            if current is None or created >= current[0]:
+                newest[root_id] = (created, str(item.get("id") or ""))
+        changed = False
+        for root_id in scanned_ids:
+            item = watched.get(root_id)
+            if not isinstance(item, dict):
+                continue
+            reply_until, reply_id = newest.get(root_id, (None, ""))
+            before = (item.get("last_scan"), item.get("reply_until"), item.get("last_reply_id"))
+            self.state.mark_watched_scan(team_id, channel_id, root_id, now, reply_until, reply_id)
+            after = (item.get("last_scan"), item.get("reply_until"), item.get("last_reply_id"))
+            if after != before:
+                changed = True
+        return changed
 
     def _pace(self) -> None:
         gap = float(self.settings.min_request_interval_seconds or 0)
@@ -376,15 +440,8 @@ def _root_time(root: dict[str, Any]) -> datetime | None:
     return parse_dt(root.get("lastModifiedDateTime") or root.get("createdDateTime"))
 
 
-def _needs_replies(
-    modified: datetime | None,
-    cursor: datetime | None,
-    baseline: datetime | None,
-) -> bool:
-    if cursor is not None:
-        return modified is not None and modified > cursor
-    if modified is None:
-        return True
-    if baseline is not None and modified < baseline:
-        return False
-    return True
+def _root_modified(roots: list[dict[str, Any]], root_id: str) -> datetime | None:
+    for root in roots:
+        if str(root.get("id") or "") == root_id:
+            return _root_time(root)
+    return None

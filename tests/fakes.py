@@ -91,3 +91,20 @@ class FakeGraph:
             }
         )
         return {"id": f"post-{len(self.posts)}"}
+
+    def get_channel_message(self, team_id: str, channel_id: str, message_id: str) -> dict[str, Any]:
+        for item in self.messages:
+            if str(item.get("id") or "") == message_id:
+                return item
+        return {"id": message_id, "body": {"content": ""}, "mentions": []}
+
+    def get_reply(self, team_id: str, channel_id: str, root_id: str, reply_id: str) -> dict[str, Any]:
+        for item in self.replies.get(root_id) or []:
+            if str(item.get("id") or "") == reply_id:
+                return item
+        return {
+            "id": reply_id,
+            "replyToId": root_id,
+            "body": {"content": ""},
+            "mentions": [],
+        }

@@ -205,6 +205,7 @@ def task_assign(
         sub=sub_id,
         role=sub["role"],
         leader=rt.self_id,
+        to=target_id,
     )
     text = f"{sub['title']}\n{footer}"
     _post_task_message(

@@ -216,7 +216,7 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 2. 组长：先 `role list`，按名册和专长 `role assign`。新组员加入或有人自报专长时，inbox 会再提醒。真人任务先在原线程 `send --reply` 确认已接单；组员还没有 role 就先分配，再 `task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`。催之前先 `task show` 并看原线程。最后 `task deliver`（成品默认 `--new`）和 `task close`。
 3. 其他 role：只处理自己 role 的子任务。派到 inbox 后先 `task ack` 再开工，中途用 `task progress`，做完才 `task report`。审核角色对别人的产出用 `task review`。组员自己发的角色分配会被忽略，不会回 @。
 4. 需要同事的资料、帮忙或交接：`bash scripts/muse.sh task request <任务> <子任务> --to <id:名字> --text "..."`。对方 inbox 里是 `peer_request`，用 `send --reply` 回到这条新消息上答复，或者说明做不了。不必先经过组长。
-5. inbox 里找不到本该在的派发时，先 `task show`，再 `bash scripts/muse.sh resync --since 30m` 按消息 id 回补停机期间的频道消息和回复。守护进程自己会在心跳过期后由 hook 重启，不必先停掉它再改 role 或任务；状态文件有跨进程锁，后写入的修改会和磁盘上的最新内容合并。
+5. inbox 里找不到本该在的派发时，先 `task show`，再 `bash scripts/muse.sh resync --since 2h`（窗口要盖住那条派单的时间）按消息 id 回补。根消息没 @ 本机时，轮询仍会在 `reply_lookback_hours`（默认 24 小时）内跟踪这条根消息并拉回复，不看它的 lastModifiedDateTime。想看某条消息为什么被跳过，用 `bash scripts/muse.sh debug-message <根消息 id>`。守护进程自己会在心跳过期后由 hook 重启，不必先停掉它再改 role 或任务；状态文件有跨进程锁，后写入的修改会和磁盘上的最新内容合并。
 
 派单线程里，每个组员只用一条 `task ack` 接单。确认、追问和中途进度留在原线程。卡住、做完、向同事要资料或交接，默认新开一条频道消息，正文写上来源线程。线程已经关闭或回复轮次已经满了，也用 `send --new --source <根消息> --text "..."`。`--reply` 遇到已关闭或过长的线程会被拒绝。任务关闭后，这条线程不再因下单人再次 @ 而重新打开；新的委托要发新消息。新开的消息不占原线程的回复额度。
 

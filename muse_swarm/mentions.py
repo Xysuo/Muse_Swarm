@@ -11,30 +11,91 @@ import re
 from typing import Any
 
 _AT_TAG = re.compile(r"<at\b[^>]*>.*?</at>", re.IGNORECASE | re.DOTALL)
+_AT_LABEL = re.compile(
+    r"<at\b[^>]*\bid\s*=\s*[\"']?(\d+)[\"']?[^>]*>(.*?)</at>",
+    re.IGNORECASE | re.DOTALL,
+)
 _TAG = re.compile(r"<[^>]+>")
 _SPACE = re.compile(r"\s+")
 
 
 def html_to_text(value: str) -> str:
+    """Drop tags and decode entities, including a second pass for double encoding."""
     if not value:
         return ""
-    text = _AT_TAG.sub(" ", value)
+    text = _unescape_twice(value)
+    text = _AT_TAG.sub(" ", text)
     text = _TAG.sub(" ", text)
-    text = html_lib.unescape(text)
+    text = _unescape_twice(text)
     return _SPACE.sub(" ", text).strip()
 
 
-def mentions_user(message: dict[str, Any], user_id: str) -> bool:
-    """True only when the Graph mentions array names this user id."""
-    if not user_id:
-        return False
+def _unescape_twice(value: str) -> str:
+    text = value.replace("\xa0", " ").replace("\u200b", "").replace("\ufeff", "")
+    for _ in range(2):
+        decoded = html_lib.unescape(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def at_tags(value: str) -> list[tuple[str, str]]:
+    """Return ``(at id, visible label)`` pairs from the HTML body, in order."""
+    found: list[tuple[str, str]] = []
+    for match in _AT_LABEL.finditer(value or ""):
+        label = _SPACE.sub(" ", _unescape_twice(match.group(2))).strip()
+        found.append((match.group(1), label))
+    return found
+
+
+def same_user(left: str, right: str) -> bool:
+    return bool(left) and bool(right) and left.casefold() == right.casefold()
+
+
+def mention_users(message: dict[str, Any]) -> list[dict[str, str]]:
+    """Users named by the Graph mentions array, matched to ``<at id>`` when present."""
+    by_index: dict[str, dict[str, str]] = {}
+    ordered: list[dict[str, str]] = []
     for item in message.get("mentions") or []:
         if not isinstance(item, dict):
             continue
         user = (item.get("mentioned") or {}).get("user") or {}
-        if str(user.get("id") or "") == user_id:
-            return True
-    return False
+        user_id = str(user.get("id") or "")
+        if not user_id:
+            continue
+        person = {
+            "id": user_id,
+            "displayName": str(user.get("displayName") or item.get("mentionText") or user_id),
+            "mention_id": str(item.get("id") if item.get("id") is not None else ""),
+        }
+        ordered.append(person)
+        if person["mention_id"]:
+            by_index[person["mention_id"]] = person
+    return ordered if ordered else list(by_index.values())
+
+
+def mentions_user(message: dict[str, Any], user_id: str) -> bool:
+    """True when the mentions array names this user id. Comparison ignores case."""
+    if not user_id:
+        return False
+    return any(same_user(person["id"], user_id) for person in mention_users(message))
+
+
+def mentions_incomplete(message: dict[str, Any]) -> bool:
+    """True when the HTML has an @ tag the mentions array does not explain.
+
+    The channel list sometimes returns the ``<at>`` body without the mentions
+    array. A follow-up GET by id is what fills it in.
+    """
+    body = ((message.get("body") or {}).get("content")) or ""
+    tags = at_tags(body)
+    if not tags:
+        return False
+    known = {person["mention_id"] for person in mention_users(message) if person["mention_id"]}
+    if not known:
+        return True
+    return any(index not in known for index, _label in tags)
 
 
 def mention_label(name: str | None, fallback: str) -> str:

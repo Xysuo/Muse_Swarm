@@ -30,6 +30,8 @@ usage() {
     channels    list / add / remove 频道
     role        list，或 assign <用户|显示名> <role> [--specialty 专长]
     resync      回补停机期间的消息，--since 30m 表示向前 30 分钟
+    debug-message <消息 id> [--thread <根消息 id>]
+                打印 mentions、解析出的标记和判定，不发消息
 EOF
 }
 
@@ -68,7 +70,7 @@ case "$cmd" in
     need_venv
     exec "$PY" -u -m muse_swarm check
     ;;
-  inbox|roster|task|send|channels|role|resync)
+  inbox|roster|task|send|channels|role|resync|debug-message)
     need_venv
     exec "$PY" -u -m muse_swarm "$@"
     ;;

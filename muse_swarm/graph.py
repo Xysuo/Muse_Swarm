@@ -107,7 +107,20 @@ class GraphClient:
     def list_replies(self, team_id: str, channel_id: str, root_id: str) -> list[dict[str, Any]]:
         return self._paged(
             f"/teams/{team_id}/channels/{channel_id}/messages/{root_id}/replies",
+            params={"$top": "50"},
             limit_pages=1,
+        )
+
+    def get_channel_message(self, team_id: str, channel_id: str, message_id: str) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            f"/teams/{team_id}/channels/{channel_id}/messages/{message_id}",
+        )
+
+    def get_reply(self, team_id: str, channel_id: str, root_id: str, reply_id: str) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            f"/teams/{team_id}/channels/{channel_id}/messages/{root_id}/replies/{reply_id}",
         )
 
     def list_members(self, team_id: str, channel_id: str) -> list[dict[str, str]]:

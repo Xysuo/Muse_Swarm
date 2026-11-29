@@ -73,8 +73,8 @@ chmod 600 config.json
 | `min_request_interval_seconds` | 同一频道两次 Graph 读取之间的间隔，默认 1，用来贴近每秒 1 次的频道消息限额 |
 | `message_page_size` | 每次拉取的根消息条数，只取一页，限制在 20 到 50 |
 | `recent_thread_limit` | 本机参与过、继续拉回复的 thread 上限，默认 10 |
-| `reply_scan_limit` | 每轮按游标额外拉取回复的根消息数，默认 15 |
-| `reply_lookback_hours` | 本机已经参与过的 thread，在多少小时内继续扫描回复，默认 24 |
+| `reply_scan_limit` | 每轮最多拉多少条根消息的回复，默认 15。多出来的下一轮再看，避免把频道打满 |
+| `reply_lookback_hours` | 最近多少小时内见过的根消息都跟踪并拉回复，默认 24。不看根消息的 lastModifiedDateTime，根消息没 @ 本机也会看回复 |
 | `guard.max_replies_per_thread` | 每条 thread 本机最多发多少条回复，默认 12。`send --new` 和 `task blocked` / `task report` / `task request` / `task deliver --new` 不占这个额度 |
 | `guard.max_pingpong` | 同一对人和同一种消息，在时间窗里最多多少条，默认 4。不带 `--mention` 的 `send`、`task ack`、`task progress` 不计。ack、progress、request、answer、report 分开计数，短回复不占正式回报的额度 |
 | `guard.pingpong_window_seconds` | 上面这种计数的时间窗，默认 600 秒 |
@@ -99,7 +99,7 @@ chmod 600 config.json
 
 叫醒 Muse 优先用 Muse hook：把 `scripts/hooks/muse-swarm-watch.sh` 接成大约每 5 秒一次的 hook（`source "$HATCH_HOOK_RUNTIME"`，有未确认事件就 `wake`，没有就 `silent`）。安装步骤以运行时自己的 hook 界面为准，参考仓库没有公开注册 API，详见 [AGENTS.md](AGENTS.md)。处理完跑 `scripts/hooks/muse-swarm-warm-wait.sh` 守候，默认空闲 180 秒、总上限 1800 秒。
 
-没有 Muse hook 时，用 `wake_command`（或 `MUSE_WAKE_COMMAND`）作后备。inbox 写入新事件时运行它，并在参数末尾加上事件文件路径。URL 和签名密钥放在权限 `600` 的文件或环境变量里，不要写进命令或日志。也可以改成每 5 分钟的定时例程。`muse.sh check` 在 hook 最近没有运行、并且也没配 `wake_command` 时只给警告，两种配法都会写在警告里，不会因此失败。守护进程不调用模型。停机期间漏掉的消息用 `scripts/muse.sh resync --since 30m` 回补。
+没有 Muse hook 时，用 `wake_command`（或 `MUSE_WAKE_COMMAND`）作后备。inbox 写入新事件时运行它，并在参数末尾加上事件文件路径。URL 和签名密钥放在权限 `600` 的文件或环境变量里，不要写进命令或日志。也可以改成每 5 分钟的定时例程。`muse.sh check` 在 hook 最近没有运行、并且也没配 `wake_command` 时只给警告，两种配法都会写在警告里，不会因此失败。守护进程不调用模型。停机期间漏掉的消息用 `scripts/muse.sh resync --since 30m` 回补。回复不会改根消息的 `lastModifiedDateTime`，所以轮询对最近 `reply_lookback_hours` 里的每条根消息拉 replies，不管这条根有没有 @ 本机。频道 `messages/delta` 不拿来发现回复：v1.0 没有这个接口，beta 虽然接受委托权限 `ChannelMessage.Read.All`，但说明里回复仍要另拉，而且第一次同步会扫全量历史。`debug-message <根消息 id>` 只打印 mentions、标记和判定。
 
 `guard.subtask_timeout_seconds`（默认 1800）和 `guard.task_timeout_seconds`（默认 7200）到期后，守护进程只往 inbox 写一条超时事件，不自己发催办。
 
