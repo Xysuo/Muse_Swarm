@@ -123,6 +123,68 @@ class GraphClient:
             f"/teams/{team_id}/channels/{channel_id}/messages/{root_id}/replies/{reply_id}",
         )
 
+
+    def get_files_folder(self, team_id: str, channel_id: str) -> dict[str, Any]:
+        """Return the channel's SharePoint files folder driveItem."""
+        return self._request(
+            "GET",
+            f"/teams/{team_id}/channels/{channel_id}/filesFolder",
+        )
+
+    def upload_channel_file(
+        self,
+        team_id: str,
+        channel_id: str,
+        filename: str,
+        content: bytes,
+        content_type: str = "application/octet-stream",
+    ) -> dict[str, Any]:
+        """Upload a file into the channel files folder.
+
+        Small files (<= 4 MiB) use a single PUT. Larger files use an upload
+        session. Returns the driveItem.
+        """
+        folder = self.get_files_folder(team_id, channel_id)
+        drive_id = str((folder.get("parentReference") or {}).get("driveId") or "")
+        folder_id = str(folder.get("id") or "")
+        if not drive_id or not folder_id:
+            raise GraphError(0, "noDrive", "filesFolder missing driveId or id")
+        safe_name = filename.replace("/", "_").replace("\\", "_")
+        if len(content) <= 4 * 1024 * 1024:
+            return self._request(
+                "PUT",
+                f"/drives/{drive_id}/items/{folder_id}:/{safe_name}:/content",
+                data=content,
+                content_type=content_type,
+            )
+        # Large file: create upload session and PUT ranges.
+        session = self._request(
+            "POST",
+            f"/drives/{drive_id}/items/{folder_id}:/{safe_name}:/createUploadSession",
+            json_body={"item": {"@microsoft.graph.conflictBehavior": "replace"}},
+        )
+        upload_url = str(session.get("uploadUrl") or "")
+        if not upload_url:
+            raise GraphError(0, "noSession", "createUploadSession returned no uploadUrl")
+        chunk = 5 * 1024 * 1024
+        total = len(content)
+        start = 0
+        result: dict[str, Any] = {}
+        while start < total:
+            end = min(start + chunk, total) - 1
+            piece = content[start : end + 1]
+            headers = {
+                "Content-Length": str(len(piece)),
+                "Content-Range": f"bytes {start}-{end}/{total}",
+            }
+            resp = self.session.put(upload_url, headers=headers, data=piece, timeout=self.timeout)
+            if resp.status_code not in (200, 201, 202):
+                raise GraphError(resp.status_code, "upload", resp.text[:200])
+            if resp.status_code in (200, 201):
+                result = resp.json()
+            start = end + 1
+        return result
+
     def list_members(self, team_id: str, channel_id: str) -> list[dict[str, str]]:
         people: list[dict[str, str]] = []
         seen: set[str] = set()
@@ -198,6 +260,8 @@ class GraphClient:
         *,
         params: dict[str, str] | None = None,
         json_body: dict[str, Any] | None = None,
+        data: bytes | None = None,
+        content_type: str | None = None,
     ) -> dict[str, Any]:
         full = url if url.startswith("https://") else f"{self.base_url}/{url.lstrip('/')}"
         force_refresh = False
@@ -212,12 +276,15 @@ class GraphClient:
                 "User-Agent": "MuseSwarm/0.1",
             }
             try:
+                if data is not None and content_type:
+                    headers["Content-Type"] = content_type
                 response = self.session.request(
                     method,
                     full,
                     headers=headers,
                     params=params,
                     json=json_body,
+                    data=data,
                     timeout=self.timeout,
                 )
             except (requests.Timeout, requests.ConnectionError) as exc:

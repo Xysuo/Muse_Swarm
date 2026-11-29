@@ -10,6 +10,7 @@ from muse_swarm.config import add_channel, load_settings, remove_channel
 from muse_swarm.graph import GraphClient
 from muse_swarm.graph import ClientError
 from muse_swarm.handler import Handler, describe_message
+from muse_swarm.mentions import escape_html
 from muse_swarm.instance import InstanceLock
 from muse_swarm.ops import (
     OpsError,
@@ -48,6 +49,44 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("run", help="启动轮询守护进程")
     _add_work_parsers(sub)
     return parser
+
+
+
+def cmd_upload(args: argparse.Namespace) -> int:
+    from pathlib import Path
+    path = Path(args.path)
+    if not path.is_file():
+        print(f"文件不存在：{path}", file=sys.stderr)
+        return 1
+    settings = load_settings()
+    prepare_runtime_dirs(settings.data_dir)
+    team_id, channel_id = resolve_channel(settings, args.team, args.channel)
+    settings.require_app()
+    graph = _graph(settings, Authenticator(settings))
+    name = args.name or path.name
+    content = path.read_bytes()
+    try:
+        item = graph.upload_channel_file(team_id, channel_id, name, content)
+    except Exception as exc:
+        print(f"上传失败：{exc}", file=sys.stderr)
+        return 1
+    web_url = str(item.get("webUrl") or "")
+    print(f"已上传：{name}")
+    if web_url:
+        print(web_url)
+    text = (args.text or "").strip()
+    if text or web_url:
+        body = text
+        if web_url:
+            body = (body + "\n" if body else "") + web_url
+        html = "<div>" + escape_html(body).replace("\n", "<br>") + "</div>"
+        if args.reply:
+            graph.send_reply(team_id, channel_id, args.reply, html)
+            print("已在线程回复链接")
+        elif text:
+            graph.send_message(team_id, channel_id, html)
+            print("已发频道消息")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -275,6 +314,13 @@ def _add_work_parsers(sub: argparse._SubParsersAction) -> None:
     _add_channel_flags(close)
     close.add_argument("task_id")
 
+    upload_parser = sub.add_parser("upload", help="上传文件到频道文件库")
+    _add_channel_flags(upload_parser)
+    upload_parser.add_argument("path", help="本地文件路径")
+    upload_parser.add_argument("--name", default="", help="上传后的文件名，默认用本地文件名")
+    upload_parser.add_argument("--text", default="", help="上传后在频道发一条带链接的消息")
+    upload_parser.add_argument("--reply", default="", help="把链接消息回复到这个线程")
+
     send_parser = sub.add_parser("send", help="按 Muse 写好的正文发送回复或新消息")
     _add_channel_flags(send_parser)
     mode = send_parser.add_mutually_exclusive_group(required=True)
@@ -367,6 +413,8 @@ def _work_command(args: argparse.Namespace) -> int:
             return _resync_command(runtime, _parse_since(args.since))
         if args.command == "debug-message":
             return _debug_message_command(runtime, team_id, channel_id, args.message_id, args.thread)
+        if args.command == "upload":
+            return cmd_upload(args)
         if args.command == "send":
             people = _parse_mentions(args.mention)
             mode = "reply" if args.reply else "new"
