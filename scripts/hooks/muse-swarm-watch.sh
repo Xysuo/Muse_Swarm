@@ -349,8 +349,9 @@ finish_inbox() {
     silent "dry-run: would wake muse_swarm_inbox"
     return 0
   fi
-  wake "muse_swarm_inbox" "$payload"
+  # wake exits the process, so the marker must be written first.
   mark_woken "$sig"
+  wake "muse_swarm_inbox" "$payload"
 }
 
 age=$(heartbeat_age)

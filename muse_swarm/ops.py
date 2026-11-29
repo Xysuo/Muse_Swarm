@@ -162,8 +162,8 @@ def task_split(
         "id": task_id,
         "root_id": task_id,
         "leader_id": rt.self_id,
-        "requester_id": thread.get("requester_id") or "",
-        "requester_name": thread.get("requester_name") or "",
+        "requester_id": _human_requester(thread, rt.self_id),
+        "requester_name": _human_requester_name(thread, rt.self_id),
         "status": "open",
         "created_at": now.isoformat(),
         "timeout_notified": False,
@@ -655,6 +655,21 @@ def _require_role(rt: Runtime, team_id: str, channel_id: str) -> str:
     if not role:
         raise OpsError("本机还没有在这个频道认领 role")
     return role
+
+
+
+def _human_requester(thread: dict[str, Any], leader_id: str) -> str:
+    """Return the human orderer. A leader is never the orderer."""
+    rid = str(thread.get("requester_id") or "")
+    if not rid or rid == leader_id:
+        return ""
+    return rid
+
+
+def _human_requester_name(thread: dict[str, Any], leader_id: str) -> str:
+    if not _human_requester(thread, leader_id):
+        return ""
+    return str(thread.get("requester_name") or "")
 
 
 def _require_leader(rt: Runtime, team_id: str, channel_id: str) -> None:

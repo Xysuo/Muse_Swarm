@@ -37,12 +37,15 @@ _ALIASES = {
 REVIEW_ROLES = frozenset({"reviewer", "supervisor"})
 
 _SPECIALTY = re.compile(r"(?:专长|擅长)\s*[:：]?\s*(.+)$")
-_SELF_CHANNEL = re.compile(r"我已认领本频道\s*([^\s。，,]+)")
-_SELF_SHORT = re.compile(r"我认领\s*([^\s。，,]+)")
+# Stop at whitespace and common punctuation / ellipsis so 「本频道了……」
+# does not swallow the trailing dots into the token.
+_ROLE_TOKEN = r"([^\s。，,；;：:！!？?…·]+)"
+_SELF_CHANNEL = re.compile(r"我已认领本频道\s*" + _ROLE_TOKEN)
+_SELF_SHORT = re.compile(r"我认领\s*" + _ROLE_TOKEN)
 # A bare 「认领 <role>」 while this Muse is @-mentioned is an instruction for
 # us, not a first-person announcement. 「已认领」 is excluded so the invite
 # text 「我已认领本频道组长」 is not treated as an order.
-_ORDER = re.compile(r"(?<!已)认领\s*([^\s。，,]+)")
+_ORDER = re.compile(r"(?<!已)认领\s*" + _ROLE_TOKEN)
 
 
 @dataclass(frozen=True)
@@ -52,10 +55,24 @@ class RoleClaim:
     kind: str  # "self" (speaker already holds it) or "order" (speaker assigns us)
 
 
+# Particles and fillers that must not become a role.
+# 「我已认领本频道了」 and 「认领一下组员」 used to capture these.
+_PARTICLES = frozenset({
+    "了", "一下", "的", "啊", "吧", "呢", "哦", "呀", "吗", "啦", "嘛",
+    "着", "过", "来", "去", "上", "下", "里", "中",
+})
+
 def normalize_role(token: str) -> str:
     cleaned = (token or "").strip()
     if cleaned.endswith("身份") and len(cleaned) > 2:
         cleaned = cleaned[: -len("身份")]
+    # Strip a leading particle so 「一下组员」 becomes 「组员」.
+    for particle in ("一下", "一个", "个"):
+        if cleaned.startswith(particle) and len(cleaned) > len(particle):
+            cleaned = cleaned[len(particle):]
+            break
+    if cleaned in _PARTICLES or not cleaned:
+        return ""
     if cleaned in _ALIASES:
         return _ALIASES[cleaned]
     lowered = cleaned.lower()
