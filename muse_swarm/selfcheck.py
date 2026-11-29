@@ -33,6 +33,9 @@ class CheckResult:
     def hint(self, message: str) -> None:
         self.lines.append(f"[提示] {message}")
 
+    def warn(self, message: str) -> None:
+        self.lines.append(f"[警告] {message}")
+
 
 def run_checks(settings: Settings | None = None, *, session: Any = None) -> CheckResult:
     settings = settings or load_settings()
@@ -131,6 +134,13 @@ def _check_config(settings: Settings, result: CheckResult) -> None:
         )
     else:
         result.ok("配置已包含应用、租户和频道")
+    if (settings.wake_command or "").strip():
+        result.ok("已配置 wake_command（具体命令不打印）")
+    else:
+        result.warn(
+            "未配置 wake_command。Muse 运行时请把 scripts/hooks/muse-swarm-watch.sh "
+            "接成大约每 5 秒的 hook。没有 hook 也没有 wake_command 时，新事件不会自动叫醒 Muse。"
+        )
     cache_parent = settings.token_cache_path.parent
     if cache_parent.is_dir():
         os.chmod(cache_parent, 0o700)
