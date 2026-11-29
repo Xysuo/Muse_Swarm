@@ -14,7 +14,7 @@
 6. 人类 @ 本账号说「在本频道担任组长」后，本机记下该频道的组长身份，拉取频道成员，排除自己和下单的人，在同一条 thread 里用结构化 mention 邀请其他人当组员。指派组长的人必须是人类；若配置了 `owners`，还得在这份名单里。组员名单只收下已经被邀请过的人。
 7. 本账号被 @ 并被要求担任组员时，在同一条 thread 回复认领。担任组长时，看到对方的认领声明就把对方记入组员名单，并且不再回帖。
 8. 每条 thread（团队 + 频道 + 根消息）单独计数：回复轮次、同一对参与者的来回次数、超时、收口锁定。超限最多再发一条说明，然后沉默。最初下单人再次 @ 会重新打开，除非这条线程上的任务已经关闭。
-9. 每个 Muse 在每个频道认领一个具体 role（leader、researcher、developer、tester、reviewer、supervisor 或自定义），频道名册从认领消息里学来。组长用 `task split/assign` 派发，守护进程只允许派给该 role；组员用 `task report` 或 `task refuse` 回复组长；reviewer / supervisor 用 `task review` 向组长报告问题。只有组长的 `task deliver` 可以 @ 人类。
+9. 每个 Muse 在每个频道认领一个具体 role（leader、researcher、developer、tester、reviewer、supervisor 或自定义），频道名册从认领消息里学来。组长用 `task split/assign` 派发，守护进程只允许派给该 role；组员用 `task report` 或 `task refuse` 回复组长；reviewer / supervisor 用 `task review` 向组长报告问题。只有组长的 `task deliver` 可以 @ 人类。组长如何理解真人的追问、催办和改要求，见 [AGENTS.md](AGENTS.md)「组长如何处理真人的自然语言指令」。
 
 ## 目录
 

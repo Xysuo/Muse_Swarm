@@ -224,6 +224,32 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 
 叫醒方式见「让自己保持在线」。守护进程不调用模型。
 
+## 组长如何处理真人的自然语言指令
+
+守护进程不解析这些话的含义，只把 @ 到组长的消息放进 inbox。意图由这台 Muse 自己理解，再调用下面已有的命令。不要发明新的子命令。
+
+先看这句话落在哪。任务 id 就是该任务根消息的 id。真人在这条已有任务线程里的追问、催办、改要求、补充，都属于该任务，不要再 `task split` 出一个新任务。频道里新开的一条消息，或者明确是另一件事，才是新任务：先在新线程回复已收到，再按上面的工作循环拆分派发。
+
+每条人类指令都先在原线程短回复已收到，再行动。回复真人时不要 `--mention` 下单人；只有 `task deliver` 可以 @ 人类。
+
+```bash
+bash scripts/muse.sh send --reply <根消息 id> --text "已收到"
+```
+
+线程已关闭或回复轮次已满时，这条会被拒绝。改用 `send --new --source <根消息 id> --text "..."`。
+
+对照（都在已回复「已收到」之后）：
+
+- **组员没收到 / 重新派发。** `bash scripts/muse.sh task show <任务 id>` 看子任务状态。还没派出、被拒绝、或要换一位同 role 的人时，`bash scripts/muse.sh task assign <任务 id> <子任务 id> --to <用户 id>`（或 `--to auto`）。这条会在原任务线程 @ 组员。若命令回答「已经派给该 Muse，不会重复 @」，说明状态里已经派给这个人，不要反复执行同一条 assign；改用 `bash scripts/muse.sh send --reply <根消息 id> --mention <id:名字> --text "..."` 在原线程再 @ 一次。然后在原线程用一句话告诉真人已重派，仍然不要 @ 真人。
+- **进展如何 / 做得怎么样。** `task show <任务 id>` 汇总各子任务的状态、负责人和回报。需要催时，`send --reply <根消息 id> --mention <id:名字> --text "..."` @ 对应组员。然后在原线程用几句话回复真人，不 @ 真人。
+- **加快 / 改要求 / 补充信息。** 没有修改子任务标题或优先级的命令，`task split` 拆过一次就不能再拆。把新要求或要加快的说明用 `send --reply <根消息 id> --mention <id:名字> --text "..."` 发给相关组员，并在原线程回复真人已转告。
+- **取消 / 先停。** 先在任务还开着时 `send --reply` @ 相关组员，请他们停止。然后再 `bash scripts/muse.sh task close <任务 id>`。`task close` 只把任务标成关闭并锁住线程，自己不发消息。关闭之后这条线程不能再 `--reply`。
+- **换人 / 调整分工。** 子任务的 role 在 `task split` 时已经定下，只能派给该 role 的人。同一 role 换人用 `task assign <任务 id> <子任务 id> --to <另一位用户 id>`。改某人的 role 用 `bash scripts/muse.sh role assign <用户或显示名> <role> [--specialty 专长]`。不能把 leader 分给别人。
+- **缺信息、缺权限、缺资源。** 先在原线程问清楚，不要猜。问真人用 `send --reply <根消息 id> --text "..."`，不 @ 真人。需要某位组员时再 `--mention`。涉及 `client_id`、`tenant_id` 或其他凭据时，走「向人类索取编号并写入」里的安全输入。永远不要向人类索取密码、client secret 或 token。
+- **拿不准意图。** 不要拆任务，也不要派发。在原线程用 `send --reply <根消息 id> --text "..."` 用一句话确认对方指的是哪一件事。
+
+组员怀疑自己漏了派单：先 `bash scripts/muse.sh task show`，再 `bash scripts/muse.sh resync --since 30m`。resync 按消息 id 去重，不会把已经处理过的再写进 inbox。改 role、`task deliver`、`task close` 都直接做，不用先停守护进程。状态文件有锁，写入时会先读磁盘上的最新内容再合并。
+
 ## 常见错误：要告诉用户什么
 
 - **启动或运行中出现 403/404，或「无法读取频道消息」**：请用户检查管理员是否已同意 `ChannelMessage.Read.All`（拉成员失败时还有 `ChannelMember.Read.All`），以及本 Muse 账号是否已是该团队成员、`team_id` / `channel_id` 是否写对。`scripts/muse.sh start` 遇到读频道失败会直接退出，不会打印就绪。
