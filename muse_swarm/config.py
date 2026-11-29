@@ -61,6 +61,7 @@ class Settings:
     min_request_interval_seconds: float = 0
     recent_thread_limit: int = 10
     wake_command: str = ""
+    replay_lookback_seconds: int = 900
 
     @property
     def scopes(self) -> list[str]:

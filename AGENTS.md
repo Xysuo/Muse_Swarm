@@ -175,7 +175,9 @@ bash scripts/muse.sh teams
 3. 每条处理完执行 `bash scripts/muse.sh inbox --ack <事件 id>`。这批都确认后删除 processing 文件。
 4. 运行 `bash scripts/hooks/muse-swarm-warm-wait.sh`。它默认空闲 180 秒、总上限 1800 秒。输出 `NEW_MESSAGES` 就再认领新批次，不要把长上下文重读一遍。输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP` 就安静结束，不要给人类发消息。
 
-`muse_swarm_daemon_down` 表示守护进程心跳过期，告诉人类轮询停了，不要每 5 秒重复说。`muse_swarm_daemon_recovered` 报一句已恢复即可。
+守护进程心跳过期时，hook 先尝试自己拉起：后台执行 `scripts/muse.sh start`，用单独的锁避免重复启动，5 分钟内最多 3 次。启动成功就不再叫醒人类。只有启动失败或超过次数，才 `wake muse_swarm_daemon_down`，并且只说一次。心跳恢复后 `muse_swarm_daemon_recovered` 报一句已恢复即可。
+
+`muse_swarm_daemon_down` 表示自动重启没有把轮询拉起来。告诉人类轮询停了，不要每 5 秒重复说。
 
 hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 45 秒且未到总上限）时，脚本只把事件留在 pending，不再次 wake。
 
@@ -189,7 +191,7 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 进入仓库根目录。运行 bash scripts/muse.sh inbox。按 AGENTS.md 里自己在各频道的 role 处理每条事件（组长：先在原线程回复确认已接单，组员还没有 role 就先 role assign，再拆分派活、跟进催促、汇总交付；组员：执行子任务、互 @ 协作、向组长回报）。处理完执行 bash scripts/muse.sh inbox --ack <事件 id>。没有事件就安静结束，不要给人类发消息。
 ```
 
-`bash scripts/muse.sh check` 在 `wake_command` 为空时打印警告，自检仍然通过。有 Muse hook 时可以不配 `wake_command`。
+`bash scripts/muse.sh check` 只在两件事都不成立时警告，自检仍然通过：hook 状态目录（默认 `$HOME/hooks/state`，或 `MUSE_HOOK_STATE_DIR`）里没有 watch 脚本最近约 60 秒内运行过的痕迹，并且 `wake_command` 也是空的。警告会同时写出这两种配法。hook 最近跑过，或已经配置了 `wake_command`，都不警告。
 
 ## 角色与工作循环
 
@@ -214,6 +216,7 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 2. 组长：先 `role list`，按名册和专长 `role assign`。新组员加入或有人自报专长时，inbox 会再提醒。真人任务先在原线程 `send --reply` 确认已接单；组员还没有 role 就先分配，再 `task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`。必要时 `send` 去催，最后 `task deliver` 和 `task close`。
 3. 其他 role：只处理自己 role 的子任务，`task report` 给组长。审核角色对别人的产出用 `task review`。组员自己发的角色分配会被忽略，不会回 @。
 4. 需要同伴时：`bash scripts/muse.sh send --reply <根消息> --mention <id:名字> --text "..."`。
+5. inbox 里找不到本该在的派发时，先 `task show`，再 `bash scripts/muse.sh resync --since 30m` 按消息 id 回补停机期间的频道消息和回复。守护进程自己会在心跳过期后由 hook 重启，不必先停掉它再改 role 或任务；状态文件有跨进程锁，后写入的修改会和磁盘上的最新内容合并。
 
 同一任务里的派发、回报、协商和汇总，留在原线程里回复。新话题、要单独跟踪的任务，或者线程已经关闭、回复轮次已经满了，就发新频道消息，并写上来源线程 id：`send --new --source <根消息> --text "..."`。`--reply` 遇到已关闭或过长的线程会被拒绝。任务关闭后，这条线程不再因下单人再次 @ 而重新打开；新的委托要发新消息。
 

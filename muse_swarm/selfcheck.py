@@ -5,12 +5,17 @@ from __future__ import annotations
 import importlib
 import os
 import sys
+import time
+from pathlib import Path
 from typing import Any
 
 import requests
 
 from muse_swarm.config import Settings, load_settings
 from muse_swarm.secure import prepare_runtime_dirs
+
+HOOK_FRESH_SECONDS = 60
+WATCH_HEARTBEAT_NAME = "muse-swarm-watch-heartbeat"
 
 NETWORK_TARGETS = (
     ("login.microsoftonline.com", "https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration"),
@@ -117,6 +122,23 @@ def _check_network(result: CheckResult, *, session: Any) -> None:
         result.ok(f"网络可达 {name}（HTTP {response.status_code}）")
 
 
+def hook_state_dir() -> Path:
+    raw = os.environ.get("MUSE_HOOK_STATE_DIR") or os.environ.get("MUSE_HOOK_STATE") or ""
+    if raw.strip():
+        return Path(raw).expanduser()
+    return Path.home() / "hooks" / "state"
+
+
+def hook_watch_is_fresh(max_age: float = HOOK_FRESH_SECONDS) -> bool:
+    """True when the watch script has touched its heartbeat within ``max_age`` seconds."""
+    path = hook_state_dir() / WATCH_HEARTBEAT_NAME
+    try:
+        age = time.time() - path.stat().st_mtime
+    except OSError:
+        return False
+    return 0 <= age <= max_age
+
+
 def _check_config(settings: Settings, result: CheckResult) -> None:
     missing = []
     if not settings.client_id:
@@ -136,10 +158,13 @@ def _check_config(settings: Settings, result: CheckResult) -> None:
         result.ok("配置已包含应用、租户和频道")
     if (settings.wake_command or "").strip():
         result.ok("已配置 wake_command（具体命令不打印）")
+    elif hook_watch_is_fresh():
+        result.ok("Muse hook 最近运行过，新事件会由 hook 叫醒")
     else:
         result.warn(
-            "未配置 wake_command。Muse 运行时请把 scripts/hooks/muse-swarm-watch.sh "
-            "接成大约每 5 秒的 hook。没有 hook 也没有 wake_command 时，新事件不会自动叫醒 Muse。"
+            "没有 Muse hook，也没有 wake_command，新事件不会自动叫醒 Muse。"
+            "任选一种：把 scripts/hooks/muse-swarm-watch.sh 接成大约每 5 秒的 hook；"
+            "或设置 wake_command / MUSE_WAKE_COMMAND。"
         )
     cache_parent = settings.token_cache_path.parent
     if cache_parent.is_dir():

@@ -12,6 +12,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DATA_DIR=${MUSE_DATA_DIR:-$ROOT/var}
 STATE_DIR=${MUSE_HOOK_STATE_DIR:-${MUSE_HOOK_STATE:-$HOME/hooks/state}}
 mkdir -p "$STATE_DIR"
+touch "$STATE_DIR/muse-swarm-watch-heartbeat"
 exec 9>"$STATE_DIR/muse-swarm-watch.lock"
 if ! flock -n 9; then
   exit 0
@@ -25,6 +26,10 @@ WARM=$STATE_DIR/muse-swarm-warm.json
 ALERT=$STATE_DIR/muse-swarm-alert.json
 STALE=${MUSE_DAEMON_STALE_SECONDS:-90}
 CLAIM_STALE=${MUSE_CLAIM_STALE_SECONDS:-600}
+START_CMD=${MUSE_DAEMON_START:-bash "$ROOT/scripts/muse.sh" start}
+RESTART_MAX=${MUSE_RESTART_MAX:-3}
+RESTART_WINDOW=${MUSE_RESTART_WINDOW:-300}
+RESTARTS=$STATE_DIR/muse-swarm-restarts.json
 DRY=${HATCH_HOOK_DRY_RUN:-0}
 NOW=$(date +%s)
 
@@ -79,6 +84,67 @@ with open(tmp, "w", encoding="utf-8") as handle:
     json.dump({"down_alerted": flag}, handle)
 os.replace(tmp, path)
 PY
+}
+
+try_restart() {
+  # 0: started or already starting. 1: failed. 2: rate limit.
+  # Dry-run must not spawn a daemon; the caller then only logs the alarm it would send.
+  if [ "$DRY" = "1" ]; then
+    return 1
+  fi
+  exec 7>"$STATE_DIR/muse-swarm-restart.lock"
+  if ! flock -n 7; then
+    silent "daemon restart already running"
+    return 0
+  fi
+  local decision
+  decision=$(python3 - "$NOW" "$RESTART_WINDOW" "$RESTART_MAX" "$RESTARTS" <<'PY' || true
+import json, os, sys
+now, window, limit, path = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+attempts = []
+if os.path.isfile(path):
+    try:
+        loaded = json.load(open(path, encoding="utf-8"))
+        if isinstance(loaded, list):
+            attempts = loaded
+    except Exception:
+        attempts = []
+kept = []
+for item in attempts:
+    if isinstance(item, (int, float)) and now - int(item) < window:
+        kept.append(int(item))
+if len(kept) >= limit:
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(kept, handle)
+    os.replace(tmp, path)
+    print("limited")
+    raise SystemExit
+kept.append(now)
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as handle:
+    json.dump(kept, handle)
+os.replace(tmp, path)
+print("ok")
+PY
+)
+  if [ "$decision" = "limited" ]; then
+    return 2
+  fi
+  if [ "$decision" != "ok" ]; then
+    return 1
+  fi
+  mkdir -p "$DATA_DIR/logs"
+  bash -c "$START_CMD" >>"$DATA_DIR/logs/hook-restart.log" 2>&1 &
+  local pid=$!
+  sleep 0.2
+  if kill -0 "$pid" 2>/dev/null; then
+    return 0
+  fi
+  if wait "$pid"; then
+    return 0
+  fi
+  return 1
 }
 
 heartbeat_age() {
@@ -224,7 +290,11 @@ finish_inbox() {
 age=$(heartbeat_age)
 alerted=$(alert_get)
 if [ "$age" -lt 0 ] || [ "$age" -gt "$STALE" ]; then
-  if [ "$alerted" != "1" ]; then
+  restart_rc=0
+  try_restart || restart_rc=$?
+  if [ "$restart_rc" -eq 0 ]; then
+    silent "daemon restart started"
+  elif [ "$alerted" != "1" ]; then
     alert_set 1
     if [ "$DRY" = "1" ]; then
       silent "dry-run: would wake muse_swarm_daemon_down"

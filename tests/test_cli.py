@@ -141,6 +141,7 @@ def test_every_registered_command_is_dispatched(tmp_path, monkeypatch, capsys):
         "task deliver value --text value",
         "task close value",
         "send --reply value --text value",
+        "resync",
         "channels list",
         "channels add value value",
         "channels remove value value",

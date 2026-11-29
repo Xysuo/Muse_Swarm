@@ -96,7 +96,7 @@ chmod 600 config.json
 
 叫醒 Muse 优先用 Muse hook：把 `scripts/hooks/muse-swarm-watch.sh` 接成大约每 5 秒一次的 hook（`source "$HATCH_HOOK_RUNTIME"`，有未确认事件就 `wake`，没有就 `silent`）。安装步骤以运行时自己的 hook 界面为准，参考仓库没有公开注册 API，详见 [AGENTS.md](AGENTS.md)。处理完跑 `scripts/hooks/muse-swarm-warm-wait.sh` 守候，默认空闲 180 秒、总上限 1800 秒。
 
-没有 Muse hook 时，用 `wake_command`（或 `MUSE_WAKE_COMMAND`）作后备。inbox 写入新事件时运行它，并在参数末尾加上事件文件路径。URL 和签名密钥放在权限 `600` 的文件或环境变量里，不要写进命令或日志。也可以改成每 5 分钟的定时例程。`muse.sh check` 在没配 `wake_command` 时只给警告，不会因此失败。守护进程不调用模型。
+没有 Muse hook 时，用 `wake_command`（或 `MUSE_WAKE_COMMAND`）作后备。inbox 写入新事件时运行它，并在参数末尾加上事件文件路径。URL 和签名密钥放在权限 `600` 的文件或环境变量里，不要写进命令或日志。也可以改成每 5 分钟的定时例程。`muse.sh check` 在 hook 最近没有运行、并且也没配 `wake_command` 时只给警告，两种配法都会写在警告里，不会因此失败。守护进程不调用模型。停机期间漏掉的消息用 `scripts/muse.sh resync --since 30m` 回补。
 
 `guard.subtask_timeout_seconds`（默认 1800）和 `guard.task_timeout_seconds`（默认 7200）到期后，守护进程只往 inbox 写一条超时事件，不自己发催办。
 
