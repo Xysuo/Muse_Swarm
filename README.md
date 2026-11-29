@@ -69,7 +69,7 @@ chmod 600 config.json
 | `team_id` | 团队 ID。也可用 `MUSE_TEAM_ID` |
 | `channel_id` | 频道 ID，形如 `19:...@thread.tacv2`。也可用 `MUSE_CHANNEL_ID` |
 | `owners` | 允许指派组长的 Azure AD 对象 ID（不是邮箱），JSON 数组或环境变量 `MUSE_OWNERS`（逗号分隔）。留空时不限制人类；生产环境应填上 |
-| `poll_interval_seconds` | 轮询间隔，默认 15，最小 5，另加最多 3 秒随机抖动。也可用 `MUSE_POLL_INTERVAL` |
+| `poll_interval_seconds` | 轮询间隔，默认 15，最小 2，另加最多 3 秒随机抖动。也可用 `MUSE_POLL_INTERVAL` |
 | `min_request_interval_seconds` | 同一频道两次 Graph 读取之间的间隔，默认 1，用来贴近每秒 1 次的频道消息限额 |
 | `message_page_size` | 每次拉取的根消息条数，只取一页，限制在 20 到 50 |
 | `recent_thread_limit` | 本机参与过、继续拉回复的 thread 上限，默认 10 |
