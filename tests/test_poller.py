@@ -188,7 +188,7 @@ def test_get_me_retries_transient_errors(tmp_path, capsys, monkeypatch):
     assert texts.READY_MESSAGE in capsys.readouterr().out
 
 
-def test_replies_are_fetched_only_after_the_cursor(tmp_path):
+def test_reply_scan_follows_the_lookback_window_not_last_modified(tmp_path):
     graph = FakeGraph()
     calls = []
 
@@ -197,11 +197,11 @@ def test_replies_are_fetched_only_after_the_cursor(tmp_path):
         return []
 
     graph.list_replies = list_replies
-    old = message("old", "human", "Alice", "hi", created="2026-11-28T10:00:00Z")
-    old["lastModifiedDateTime"] = "2026-11-28T10:00:00Z"
-    new = message("new", "human", "Alice", "hi", created="2026-11-28T13:00:00Z")
-    new["lastModifiedDateTime"] = "2026-11-28T13:00:00Z"
-    graph.messages = [old, new]
+    ancient = message("ancient", "human", "Alice", "hi", created="2026-11-20T10:00:00Z")
+    ancient["lastModifiedDateTime"] = "2026-11-28T13:30:00Z"
+    quiet = message("quiet", "human", "Alice", "hi", created="2026-11-28T10:00:00Z")
+    quiet["lastModifiedDateTime"] = "2026-11-28T10:00:00Z"
+    graph.messages = [ancient, quiet]
     settings = Settings(
         client_id="client",
         tenant_id="tenant",
@@ -214,7 +214,7 @@ def test_replies_are_fetched_only_after_the_cursor(tmp_path):
     state.save()
     poller = Poller(settings, graph, Handler(graph=graph, state=state, self_id="muse-1"), state)
     poller.poll_once(now=NOW)
-    assert calls == ["new"]
+    assert calls == ["quiet"]
 
 
 def test_rate_limit_does_not_reload_saved_role(tmp_path):

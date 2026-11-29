@@ -40,13 +40,14 @@ class RedactFilter(logging.Filter):
 
 def configure_logging(log_path: Path | None = None, *, verbose: bool = False) -> logging.Logger:
     logger = logging.getLogger("muse_swarm")
-    logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+    logger.setLevel(logging.DEBUG)
     logger.handlers.clear()
     logger.propagate = False
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
     redactor = RedactFilter()
 
     stream = logging.StreamHandler()
+    stream.setLevel(logging.DEBUG if verbose else logging.INFO)
     stream.setFormatter(formatter)
     stream.addFilter(redactor)
     logger.addHandler(stream)
@@ -55,6 +56,7 @@ def configure_logging(log_path: Path | None = None, *, verbose: bool = False) ->
         log_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         log_path.parent.chmod(0o700)
         file_handler = logging.FileHandler(log_path, encoding="utf-8")
+        file_handler.setLevel(logging.DEBUG)
         file_handler.setFormatter(formatter)
         file_handler.addFilter(redactor)
         logger.addHandler(file_handler)

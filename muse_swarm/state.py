@@ -477,6 +477,75 @@ class StateStore:
             found = found[: max(0, limit)]
         return [root_id for _last, root_id in found]
 
+    def note_watched_root(
+        self,
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        created: datetime | None,
+    ) -> None:
+        """Remember a root so later replies can be fetched without a local thread."""
+        if not root_id:
+            return
+        node = self.channel(team_id, channel_id)
+        watched = node.get("watched_roots")
+        if not isinstance(watched, dict):
+            watched = {}
+            node["watched_roots"] = watched
+        item = watched.get(root_id)
+        if not isinstance(item, dict):
+            item = {"reply_until": None, "last_reply_id": "", "last_scan": None}
+            watched[root_id] = item
+        if created is not None and not item.get("created"):
+            item["created"] = created.isoformat()
+
+    def prune_watched_roots(self, team_id: str, channel_id: str, cutoff: datetime) -> None:
+        node = self.channel(team_id, channel_id)
+        watched = node.get("watched_roots")
+        if not isinstance(watched, dict):
+            return
+        for root_id, item in list(watched.items()):
+            created = parse_dt(item.get("created")) if isinstance(item, dict) else None
+            if created is not None and created < cutoff:
+                del watched[root_id]
+
+    def watched_scan_order(self, team_id: str, channel_id: str) -> list[str]:
+        node = self.channel(team_id, channel_id)
+        watched = node.get("watched_roots") or {}
+        if not isinstance(watched, dict):
+            return []
+        rows: list[tuple[datetime, datetime, str]] = []
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        for root_id, item in watched.items():
+            if not isinstance(item, dict):
+                item = {}
+            last = parse_dt(item.get("last_scan")) or oldest
+            created = parse_dt(item.get("created")) or last
+            rows.append((last, created, str(root_id)))
+        rows.sort()
+        return [root_id for _last, _created, root_id in rows]
+
+    def mark_watched_scan(
+        self,
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        now: datetime,
+        reply_until: datetime | None,
+        last_reply_id: str,
+    ) -> None:
+        node = self.channel(team_id, channel_id)
+        watched = node.get("watched_roots") or {}
+        item = watched.get(root_id) if isinstance(watched, dict) else None
+        if not isinstance(item, dict):
+            return
+        item["last_scan"] = now.isoformat()
+        if reply_until is not None:
+            current = parse_dt(item.get("reply_until"))
+            if current is None or reply_until > current:
+                item["reply_until"] = reply_until.isoformat()
+                item["last_reply_id"] = last_reply_id or item.get("last_reply_id") or ""
+
 
 def _snapshot(data: dict[str, Any]) -> dict[str, Any]:
     """Fill keys a writer always keeps, without treating that as a user edit."""
