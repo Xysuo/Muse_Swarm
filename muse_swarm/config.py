@@ -23,7 +23,7 @@ SCOPES = [
     "ChannelMember.Read.All",
 ]
 
-MIN_POLL_SECONDS = 5
+MIN_POLL_SECONDS = 2
 
 
 @dataclass

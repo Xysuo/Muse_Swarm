@@ -12,11 +12,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DATA_DIR=${MUSE_DATA_DIR:-$ROOT/var}
 STATE_DIR=${MUSE_HOOK_STATE_DIR:-${MUSE_HOOK_STATE:-$HOME/hooks/state}}
 mkdir -p "$STATE_DIR"
-touch "$STATE_DIR/muse-swarm-watch-heartbeat"
 exec 9>"$STATE_DIR/muse-swarm-watch.lock"
 if ! flock -n 9; then
   exit 0
 fi
+touch "$STATE_DIR/muse-swarm-watch-heartbeat"
 
 INBOX=$DATA_DIR/inbox
 HEARTBEAT=$DATA_DIR/daemon-heartbeat
@@ -135,7 +135,8 @@ PY
     return 1
   fi
   mkdir -p "$DATA_DIR/logs"
-  bash -c "$START_CMD" >>"$DATA_DIR/logs/hook-restart.log" 2>&1 &
+  # Close lock FDs so the daemon does not inherit them and hold the flock.
+  bash -c "exec 7>&- 9>&-; $START_CMD" >>"$DATA_DIR/logs/hook-restart.log" 2>&1 &
   local pid=$!
   sleep 0.2
   if kill -0 "$pid" 2>/dev/null; then

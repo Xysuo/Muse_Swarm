@@ -31,7 +31,7 @@ def test_env_overrides_file(tmp_path, monkeypatch):
     assert settings.client_id == "from-env"
     assert settings.tenant_id == "tenant-file"
     assert [(item.team_id, item.channel_id) for item in settings.channels] == [("team-env", "channel-env")]
-    assert settings.poll_interval_seconds == 5
+    assert settings.poll_interval_seconds == 2
     assert settings.guard.max_replies_per_thread == 3
     assert "ChannelMessage.Send" in settings.scopes
     assert "ChannelMember.Read.All" in settings.scopes
