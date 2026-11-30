@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 
 from muse_swarm.auth import Authenticator, LoginError, NeedsLogin
@@ -48,9 +49,49 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("login", help="设备码登录并调用 Graph /me 验活")
     sub.add_parser("teams", help="列出已加入的团队和频道编号")
     sub.add_parser("run", help="启动轮询守护进程")
+    sub.add_parser("discord", help="以 Discord Gateway 模式运行")
     _add_work_parsers(sub)
     return parser
 
+
+
+
+def cmd_discord(args: argparse.Namespace) -> int:
+    """Run with Discord Gateway instead of Teams polling."""
+    from muse_swarm.discord_client import DiscordClient
+    from muse_swarm.discord_runner import DiscordRunner
+    from muse_swarm.handler import Handler
+    from muse_swarm.state import StateStore
+
+    settings = load_settings()
+    if settings.platform != "discord" and not settings.discord_token:
+        print("未配置 Discord。请在 config.json 设置 platform=discord 和 discord_token，或设置环境变量 MUSE_DISCORD_TOKEN。", file=sys.stderr)
+        return 1
+    if not settings.discord_token:
+        print("缺少 discord_token / MUSE_DISCORD_TOKEN", file=sys.stderr)
+        return 1
+    prepare_runtime_dirs(settings.data_dir)
+    configure_logging(settings.log_path)
+    state = StateStore(settings.state_path)
+    client = DiscordClient(
+        settings.discord_token,
+        guild_id=settings.discord_guild_id,
+    )
+    handler = Handler(
+        graph=client,
+        state=state,
+        self_id="",
+        guard=settings.guard,
+        owners=set(settings.owners),
+        wake_command=settings.wake_command,
+    )
+    runner = DiscordRunner(settings, client, handler, state)
+    def _stop(*_a: object) -> None:
+        runner.request_stop()
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    runner.run()
+    return 0
 
 
 def cmd_upload(args: argparse.Namespace) -> int:
@@ -108,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
             return login()
         if args.command == "teams":
             return list_teams()
+        if args.command == "discord":
+            return cmd_discord(args)
         if args.command == "run":
             return run_daemon()
     except LoginError as exc:

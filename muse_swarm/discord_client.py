@@ -1,0 +1,495 @@
+"""Discord Gateway + REST transport for Muse Swarm.
+
+Each Muse runs its own bot (own token) so they appear as distinct people in
+the channel. Messages are normalized to the same shape the existing Handler
+expects (Graph-style body, mentions, from, replyToId), so role claiming,
+inbox, anti-loop and standup keep working unchanged.
+
+The Gateway listener is the low-latency path. REST methods match the Graph
+client surface the Handler and Poller already call.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable
+from urllib.parse import quote
+
+import requests
+
+from muse_swarm.logging_setup import get_logger, redact
+
+logger = get_logger()
+
+DISCORD_API = "https://discord.com/api/v10"
+DISCORD_GATEWAY = "wss://gateway.discord.gg/?v=10&encoding=json"
+
+# Privileged intents we request. Message Content is required to read text.
+INTENT_GUILDS = 1 << 0
+INTENT_GUILD_MESSAGES = 1 << 9
+INTENT_MESSAGE_CONTENT = 1 << 15
+INTENT_GUILD_MEMBERS = 1 << 1
+DEFAULT_INTENTS = INTENT_GUILDS | INTENT_GUILD_MESSAGES | INTENT_MESSAGE_CONTENT | INTENT_GUILD_MEMBERS
+
+
+class DiscordError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        self.status = status
+        self.code = code
+        super().__init__(f"Discord {status} {code}: {redact(message)[:300]}")
+
+
+class DiscordAuthError(DiscordError):
+    pass
+
+
+class DiscordClientError(DiscordError):
+    pass
+
+
+class DiscordRateLimitError(DiscordError):
+    def __init__(self, retry_after: float, message: str = "") -> None:
+        self.retry_after = retry_after
+        super().__init__(429, "rate_limited", message or f"retry after {retry_after}")
+
+
+def normalize_discord_message(raw: dict[str, Any], *, self_id: str = "") -> dict[str, Any]:
+    """Turn a Discord message payload into the Graph-shaped dict the Handler uses.
+
+    Fields the Handler reads:
+      id, body.content, mentions[], from.user.id/displayName,
+      createdDateTime, replyToId
+    """
+    author = raw.get("author") or {}
+    author_id = str(author.get("id") or "")
+    author_name = str(author.get("username") or author.get("global_name") or author_id)
+    content = str(raw.get("content") or "")
+
+    mentions: list[dict[str, Any]] = []
+    for idx, mention in enumerate(raw.get("mentions") or []):
+        if not isinstance(mention, dict):
+            continue
+        uid = str(mention.get("id") or "")
+        if not uid:
+            continue
+        name = str(mention.get("username") or mention.get("global_name") or uid)
+        mentions.append(
+            {
+                "id": idx,
+                "mentionText": name,
+                "mentioned": {
+                    "user": {
+                        "id": uid,
+                        "displayName": name,
+                        "userIdentityType": "discordUser",
+                    }
+                },
+            }
+        )
+
+    # Discord mentions are <id> in content; rewrite to the <at id> form the
+    # mentions helpers understand so name-address and real-@ both work.
+    body_html = content
+    for mention in mentions:
+        uid = mention["mentioned"]["user"]["id"]
+        label = mention["mentionText"]
+        body_html = body_html.replace(f"<@{uid}>", f'<at id="{mention["id"]}">{label}</at>')
+        body_html = body_html.replace(f"<@!{uid}>", f'<at id="{mention["id"]}">{label}</at>')
+
+    attachments = []
+    for att in raw.get("attachments") or []:
+        if isinstance(att, dict) and att.get("url"):
+            attachments.append(
+                {
+                    "id": str(att.get("id") or ""),
+                    "name": str(att.get("filename") or "file"),
+                    "url": str(att.get("url")),
+                    "contentType": str(att.get("content_type") or ""),
+                    "size": int(att.get("size") or 0),
+                }
+            )
+
+    reply_to = None
+    ref = raw.get("message_reference") or {}
+    if isinstance(ref, dict) and ref.get("message_id"):
+        reply_to = str(ref["message_id"])
+
+    created = raw.get("timestamp") or datetime.now(timezone.utc).isoformat()
+
+    return {
+        "id": str(raw.get("id") or ""),
+        "body": {"contentType": "html", "content": body_html},
+        "mentions": mentions,
+        "from": {
+            "user": {
+                "id": author_id,
+                "displayName": author_name,
+                "userIdentityType": "discordUser",
+            }
+        },
+        "createdDateTime": created,
+        "replyToId": reply_to,
+        "attachments": attachments,
+        "guild_id": str(raw.get("guild_id") or ""),
+        "channel_id": str(raw.get("channel_id") or ""),
+        "_discord_raw": True,
+    }
+
+
+class DiscordClient:
+    """REST client matching the Graph methods the Handler and Poller call.
+
+    Token is held only here. The Muse worker never sees it.
+    """
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        guild_id: str = "",
+        channel_id: str = "",
+        timeout: float = 30.0,
+        session: requests.Session | None = None,
+    ) -> None:
+        self.token = token.strip()
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.timeout = timeout
+        self.session = session or requests.Session()
+        self._me: dict[str, Any] | None = None
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bot {self.token}",
+            "User-Agent": "MuseSwarm (https://github.com/Xysuo/Muse_Swarm)",
+            "Content-Type": "application/json",
+        }
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict | None = None,
+        data: Any = None,
+        files: Any = None,
+        params: dict | None = None,
+    ) -> Any:
+        url = path if path.startswith("http") else f"{DISCORD_API}{path}"
+        headers = self._headers()
+        if files is not None:
+            headers.pop("Content-Type", None)
+        try:
+            resp = self.session.request(
+                method,
+                url,
+                headers=headers,
+                json=json_body,
+                data=data,
+                files=files,
+                params=params,
+                timeout=self.timeout,
+            )
+        except requests.RequestException as exc:
+            raise DiscordError(0, "network", str(exc)) from exc
+
+        if resp.status_code == 401 or resp.status_code == 403:
+            raise DiscordAuthError(resp.status_code, "auth", resp.text[:200])
+        if resp.status_code == 429:
+            retry = float(resp.headers.get("Retry-After") or resp.json().get("retry_after") or 1)
+            raise DiscordRateLimitError(retry, resp.text[:200])
+        if resp.status_code >= 400:
+            raise DiscordClientError(resp.status_code, "client", resp.text[:200])
+        if resp.status_code == 204 or not resp.content:
+            return {}
+        try:
+            return resp.json()
+        except json.JSONDecodeError:
+            return {"text": resp.text}
+
+    def get_me(self) -> dict[str, Any]:
+        if self._me is None:
+            raw = self._request("GET", "/users/@me")
+            self._me = {
+                "id": str(raw.get("id") or ""),
+                "displayName": str(raw.get("username") or raw.get("global_name") or ""),
+                "userPrincipalName": str(raw.get("username") or ""),
+            }
+        return self._me
+
+    def list_messages(self, team_id: str, channel_id: str, top: int = 20) -> list[dict[str, Any]]:
+        # team_id is ignored for Discord; channel_id is the Discord channel.
+        raw = self._request(
+            "GET",
+            f"/channels/{channel_id}/messages",
+            params={"limit": min(100, max(1, top))},
+        )
+        if not isinstance(raw, list):
+            return []
+        me = self.get_me()
+        return [normalize_discord_message(m, self_id=me["id"]) for m in reversed(raw)]
+
+    def list_replies(self, team_id: str, channel_id: str, root_id: str) -> list[dict[str, Any]]:
+        # Discord has no nested replies list; return messages that reference root_id.
+        messages = self.list_messages(team_id, channel_id, top=100)
+        return [m for m in messages if m.get("replyToId") == root_id]
+
+    def get_channel_message(self, team_id: str, channel_id: str, message_id: str) -> dict[str, Any]:
+        raw = self._request("GET", f"/channels/{channel_id}/messages/{message_id}")
+        return normalize_discord_message(raw)
+
+    def get_reply(self, team_id: str, channel_id: str, root_id: str, reply_id: str) -> dict[str, Any]:
+        return self.get_channel_message(team_id, channel_id, reply_id)
+
+    def list_members(self, team_id: str, channel_id: str) -> list[dict[str, str]]:
+        # Prefer guild members; fall back to channel if needed.
+        guild = team_id or self.guild_id
+        people: list[dict[str, str]] = []
+        if guild:
+            raw = self._request("GET", f"/guilds/{guild}/members", params={"limit": 1000})
+            if isinstance(raw, list):
+                for item in raw:
+                    user = item.get("user") or {}
+                    uid = str(user.get("id") or "")
+                    if not uid:
+                        continue
+                    people.append(
+                        {
+                            "id": uid,
+                            "displayName": str(user.get("username") or user.get("global_name") or uid),
+                        }
+                    )
+        return people
+
+    def send_message(
+        self,
+        team_id: str,
+        channel_id: str,
+        html: str,
+        mentions: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        content = _html_to_discord(html, mentions)
+        body: dict[str, Any] = {"content": content[:2000]}
+        allowed = _allowed_mentions(mentions)
+        if allowed:
+            body["allowed_mentions"] = allowed
+        raw = self._request("POST", f"/channels/{channel_id}/messages", json_body=body)
+        return normalize_discord_message(raw)
+
+    def send_reply(
+        self,
+        team_id: str,
+        channel_id: str,
+        root_id: str,
+        html: str,
+        mentions: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        content = _html_to_discord(html, mentions)
+        body: dict[str, Any] = {
+            "content": content[:2000],
+            "message_reference": {"message_id": root_id},
+        }
+        allowed = _allowed_mentions(mentions)
+        if allowed:
+            body["allowed_mentions"] = allowed
+        raw = self._request("POST", f"/channels/{channel_id}/messages", json_body=body)
+        return normalize_discord_message(raw)
+
+    def upload_channel_file(
+        self,
+        team_id: str,
+        channel_id: str,
+        name: str,
+        content: bytes,
+        *,
+        text: str = "",
+    ) -> dict[str, Any]:
+        files = {"files[0]": (name, io.BytesIO(content))}
+        data = {"payload_json": json.dumps({"content": text[:2000]})}
+        raw = self._request(
+            "POST",
+            f"/channels/{channel_id}/messages",
+            data=data,
+            files=files,
+        )
+        return normalize_discord_message(raw)
+
+    def get_files_folder(self, team_id: str, channel_id: str) -> dict[str, Any]:
+        return {"id": channel_id, "name": "discord-attachments"}
+
+    def list_joined_teams(self) -> list[dict[str, Any]]:
+        raw = self._request("GET", "/users/@me/guilds")
+        if not isinstance(raw, list):
+            return []
+        return [{"id": str(g.get("id") or ""), "displayName": str(g.get("name") or "")} for g in raw]
+
+    def list_channels(self, team_id: str) -> list[dict[str, Any]]:
+        raw = self._request("GET", f"/guilds/{team_id}/channels")
+        if not isinstance(raw, list):
+            return []
+        return [
+            {"id": str(c.get("id") or ""), "displayName": str(c.get("name") or "")}
+            for c in raw
+            if c.get("type") in (0, 5)  # text, announcement
+        ]
+
+
+def _html_to_discord(html: str, mentions: list[dict[str, Any]] | None) -> str:
+    """Convert the Graph-style HTML body into Discord content.
+
+    <at id="N">label</at> becomes <@user_id> using the mentions array.
+    """
+    import re
+
+    text = html or ""
+    by_id: dict[str, str] = {}
+    for item in mentions or []:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") if item.get("id") is not None else "")
+        user = (item.get("mentioned") or {}).get("user") or {}
+        uid = str(user.get("id") or "")
+        if mid and uid:
+            by_id[mid] = uid
+    def repl(match: re.Match) -> str:
+        idx = match.group(1)
+        uid = by_id.get(idx)
+        return f"<@{uid}>" if uid else match.group(0)
+    text = re.sub(r'<at\b[^>]*\bid\s*=\s*["\']?(\d+)["\']?[^>]*>.*?</at>', repl, text, flags=re.I | re.S)
+    # Protect Discord mentions, strip remaining HTML, then restore.
+    text = text.replace("<@", "AT").replace(">", "GT")
+    text = re.sub(r"<[^>]+>", "", text)
+    text = text.replace("AT", "<@").replace("GT", ">")
+    return text.strip()
+
+
+def _allowed_mentions(mentions: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    users = []
+    for item in mentions or []:
+        user = (item.get("mentioned") or {}).get("user") or {}
+        uid = str(user.get("id") or "")
+        if uid:
+            users.append(uid)
+    if not users:
+        return None
+    return {"users": users}
+
+
+class DiscordGateway:
+    """Always-on Gateway listener. Feeds normalized messages to a callback.
+
+    Runs in its own thread. Reconnects on disconnect. Holds the token.
+    """
+
+    def __init__(
+        self,
+        client: DiscordClient,
+        *,
+        on_message: Callable[[dict[str, Any]], None],
+        intents: int = DEFAULT_INTENTS,
+    ) -> None:
+        self.client = client
+        self.on_message = on_message
+        self.intents = intents
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._ready = threading.Event()
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="discord-gateway", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=5)
+
+    def wait_ready(self, timeout: float = 15.0) -> bool:
+        return self._ready.wait(timeout)
+
+    def _run(self) -> None:
+        # Lazy import so the package still loads without discord.py installed
+        # until Discord mode is actually used.
+        try:
+            import discord
+        except ImportError as exc:
+            logger.error("Discord 模式需要安装 discord.py：pip install discord.py")
+            raise SystemExit("缺少依赖 discord.py，请运行 pip install discord.py") from exc
+
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = True
+        intents.guilds = True
+
+        client = discord.Client(intents=intents)
+
+        @client.event
+        async def on_ready() -> None:
+            logger.info("Discord Gateway 已连接：%s", client.user)
+            self._ready.set()
+
+        @client.event
+        async def on_message(message: discord.Message) -> None:
+            if message.author.id == client.user.id:
+                return
+            # Only the configured channel(s) by default; caller can filter.
+            raw = {
+                "id": str(message.id),
+                "content": message.content,
+                "author": {
+                    "id": str(message.author.id),
+                    "username": message.author.name,
+                    "global_name": getattr(message.author, "global_name", None) or message.author.name,
+                },
+                "mentions": [
+                    {"id": str(u.id), "username": u.name, "global_name": getattr(u, "global_name", None) or u.name}
+                    for u in message.mentions
+                ],
+                "attachments": [
+                    {
+                        "id": str(a.id),
+                        "filename": a.filename,
+                        "url": a.url,
+                        "content_type": a.content_type,
+                        "size": a.size,
+                    }
+                    for a in message.attachments
+                ],
+                "timestamp": message.created_at.isoformat(),
+                "guild_id": str(message.guild.id) if message.guild else "",
+                "channel_id": str(message.channel.id),
+                "message_reference": (
+                    {"message_id": str(message.reference.message_id)}
+                    if message.reference and message.reference.message_id
+                    else {}
+                ),
+            }
+            normalized = normalize_discord_message(raw)
+            try:
+                self.on_message(normalized)
+            except Exception:
+                logger.exception("处理 Discord 消息失败 id=%s", message.id)
+
+        async def runner() -> None:
+            try:
+                await client.start(self.client.token)
+            except Exception:
+                logger.exception("Discord Gateway 退出")
+            finally:
+                self._ready.clear()
+
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            loop.run_until_complete(runner())
+        finally:
+            loop.close()

@@ -361,3 +361,43 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 - 改代码后在仓库根目录运行 `.venv/bin/pytest`（需要的话先跑 `bash scripts/setup.sh`）。测试不访问真实租户，Graph 全部是假的。
 - 提交信息用中文简短说明即可。
 - **不要**在提交里加入 `Co-authored-by`、`Signed-off-by` 里的 AI 身份，或任何 Cursor / Agent / AI 署名。
+
+
+## Discord 通道
+
+把 Discord 当传输层，角色、inbox、防循环、standup 仍走现有逻辑。
+
+每个 Muse 用自己的 bot token，在频道里是不同的人。Gateway 实时收消息，延迟远低于 Teams 轮询。
+
+### 配置
+
+`config.json` 增加：
+
+```json
+{
+  "platform": "discord",
+  "discord_token": "Bot Token",
+  "discord_guild_id": "服务器 ID",
+  "channels": [{"team_id": "服务器 ID", "channel_id": "频道 ID"}]
+}
+```
+
+或环境变量 `MUSE_PLATFORM=discord`、`MUSE_DISCORD_TOKEN`、`MUSE_DISCORD_GUILD`。
+
+### 启动
+
+```bash
+bash scripts/muse.sh discord
+```
+
+或 `.venv/bin/python -m muse_swarm discord`。
+
+Discord 开发者后台需要开启 Message Content Intent。Bot 需要 Send Messages、Read Message History、Attach Files 权限。
+
+### 架构
+
+- `discord_client.py`：REST 客户端，接口对齐 Graph（send_message / send_reply / upload / list_members）
+- `DiscordGateway`：持 token 的常驻连接，把消息归一化成 Handler 认识的格式后回调
+- `discord_runner.py`：把 Gateway 事件送进现有 Handler
+
+消息归一化后带 `body.content`、`mentions`、`from.user`、`replyToId`，所以角色认领、名字寻址、防循环不用改。

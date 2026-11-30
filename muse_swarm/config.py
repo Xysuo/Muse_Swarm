@@ -50,6 +50,9 @@ class Settings:
     client_id: str
     tenant_id: str
     channels: list[ChannelRef]
+    platform: str = "teams"
+    discord_token: str = ""
+    discord_guild_id: str = ""
     poll_interval_seconds: float = 15
     message_page_size: int = 50
     reply_scan_limit: int = 15
@@ -210,10 +213,18 @@ def load_settings(path: Path | None = None) -> Settings:
         15,
         MIN_POLL_SECONDS,
     )
+    platform = (os.environ.get("MUSE_PLATFORM") or raw.get("platform") or "teams").strip().lower()
+    if platform not in ("teams", "discord"):
+        platform = "teams"
+    discord_token = (os.environ.get("MUSE_DISCORD_TOKEN") or raw.get("discord_token") or "").strip()
+    discord_guild = (os.environ.get("MUSE_DISCORD_GUILD") or raw.get("discord_guild_id") or "").strip()
     return Settings(
         client_id=(os.environ.get("MUSE_CLIENT_ID") or raw.get("client_id") or "").strip(),
         tenant_id=(os.environ.get("MUSE_TENANT_ID") or raw.get("tenant_id") or "").strip(),
         channels=channels,
+        platform=platform,
+        discord_token=discord_token,
+        discord_guild_id=discord_guild,
         poll_interval_seconds=poll,
         message_page_size=_clamp_page_size(raw.get("message_page_size")),
         reply_scan_limit=_positive_int(raw.get("reply_scan_limit"), 15),
