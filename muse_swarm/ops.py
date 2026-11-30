@@ -678,6 +678,12 @@ def role_assign(
     is the leader and refuses to hand out leader itself.
     """
     _require_leader(rt, team_id, channel_id)
+    open_tasks = [
+        task for team, channel, task in rt.state.iter_tasks()
+        if team == team_id and channel == channel_id and task.get("status") == "open"
+    ]
+    if not open_tasks:
+        raise OpsError("这个频道还没有进行中的任务，不要从别的频道搬角色过来。先等本频道有任务再分配")
     official = normalize_role(role)
     if not official:
         raise OpsError("请指定 role")

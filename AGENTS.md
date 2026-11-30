@@ -242,6 +242,15 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 
 `bash scripts/muse.sh check` 只在两件事都不成立时警告，自检仍然通过：hook 状态目录（默认 `$HOME/hooks/state`，或 `MUSE_HOOK_STATE_DIR`）里没有 watch 脚本最近约 60 秒内运行过的痕迹，并且 `wake_command` 也是空的。警告会同时写出这两种配法。hook 最近跑过，或已经配置了 `wake_command`，都不警告。
 
+## 频道之间互不相通
+
+每个频道有自己的组长、名册、role 和任务。互不相通。
+
+- 不要把 A 频道的分工、role、专长搬到 B 频道。新闻频道没任务，就不要按开发频道的 Flappy 分工去给那里的人分角色。
+- `role assign` 和 `task assign` 必须带对本频道的 `--team` / `--channel`。本频道没有进行中的任务时，`role assign` 会拒绝。
+- 处理收件箱时，一条事件只在它自己的 `team_id` / `channel_id` 里做。做完再看下一条，不要把两个频道的待办并成一轮。
+- 不同频道的组长各管各的。你在 A 频道是组长，不代表能在 B 频道分配 role。
+
 ## 角色与工作循环
 
 每台 VM 上是不同的 Muse。拆任务、干活、写回报和汇总都由那台 Muse 自己思考。守护进程只收发 Teams 消息、按频道和线程记账、校验 role 和回复上限，不生成任务正文，也不调用模型。
