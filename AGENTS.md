@@ -410,7 +410,7 @@ bash scripts/muse.sh discord-list
 ### 架构
 
 - `discord_client.py`：REST 客户端，接口对齐 Graph（send_message / send_reply / upload / list_members）
-- `DiscordGateway`：持 token 的常驻连接，把消息归一化成 Handler 认识的格式后回调
+- `DiscordGateway`：用 websockets 连 Gateway（不用 discord.py），持 token 的常驻连接，把消息归一化成 Handler 认识的格式后回调
 - `discord_runner.py`：把 Gateway 事件送进现有 Handler
 
 消息归一化后带 `body.content`、`mentions`、`from.user`、`replyToId`，所以角色认领、名字寻址、防循环不用改。

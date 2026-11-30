@@ -382,9 +382,10 @@ def _allowed_mentions(mentions: list[dict[str, Any]] | None) -> dict[str, Any] |
 
 
 class DiscordGateway:
-    """Always-on Gateway listener. Feeds normalized messages to a callback.
+    """Always-on Gateway listener using websockets. Feeds normalized messages to a callback.
 
     Runs in its own thread. Reconnects on disconnect. Holds the token.
+    Same approach as muse-discord: no discord.py, just websockets + REST.
     """
 
     def __init__(
@@ -400,6 +401,7 @@ class DiscordGateway:
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._ready = threading.Event()
+        self._self_id: str = ""
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -417,79 +419,89 @@ class DiscordGateway:
         return self._ready.wait(timeout)
 
     def _run(self) -> None:
-        # Lazy import so the package still loads without discord.py installed
-        # until Discord mode is actually used.
         try:
-            import discord
+            import websockets
         except ImportError as exc:
-            logger.error("Discord 模式需要安装 discord.py：pip install discord.py")
-            raise SystemExit("缺少依赖 discord.py，请运行 pip install discord.py") from exc
-
-        intents = discord.Intents.default()
-        intents.message_content = True
-        intents.members = True
-        intents.guilds = True
-
-        client = discord.Client(intents=intents)
-
-        @client.event
-        async def on_ready() -> None:
-            logger.info("Discord Gateway 已连接：%s", client.user)
-            self._ready.set()
-
-        @client.event
-        async def on_message(message: discord.Message) -> None:
-            if message.author.id == client.user.id:
-                return
-            # Only the configured channel(s) by default; caller can filter.
-            raw = {
-                "id": str(message.id),
-                "content": message.content,
-                "author": {
-                    "id": str(message.author.id),
-                    "username": message.author.name,
-                    "global_name": getattr(message.author, "global_name", None) or message.author.name,
-                },
-                "mentions": [
-                    {"id": str(u.id), "username": u.name, "global_name": getattr(u, "global_name", None) or u.name}
-                    for u in message.mentions
-                ],
-                "attachments": [
-                    {
-                        "id": str(a.id),
-                        "filename": a.filename,
-                        "url": a.url,
-                        "content_type": a.content_type,
-                        "size": a.size,
-                    }
-                    for a in message.attachments
-                ],
-                "timestamp": message.created_at.isoformat(),
-                "guild_id": str(message.guild.id) if message.guild else "",
-                "channel_id": str(message.channel.id),
-                "message_reference": (
-                    {"message_id": str(message.reference.message_id)}
-                    if message.reference and message.reference.message_id
-                    else {}
-                ),
-            }
-            normalized = normalize_discord_message(raw)
-            try:
-                self.on_message(normalized)
-            except Exception:
-                logger.exception("处理 Discord 消息失败 id=%s", message.id)
-
-        async def runner() -> None:
-            try:
-                await client.start(self.client.token)
-            except Exception:
-                logger.exception("Discord Gateway 退出")
-            finally:
-                self._ready.clear()
+            logger.error("Discord 模式需要安装 websockets：pip install websockets")
+            raise SystemExit("缺少依赖 websockets，请运行 pip install websockets") from exc
 
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            loop.run_until_complete(runner())
+            loop.run_until_complete(self._gateway_loop(websockets))
         finally:
             loop.close()
+
+    async def _gateway_loop(self, websockets: Any) -> None:
+        import json as _json
+        backoff = 1.0
+        while not self._stop.is_set():
+            try:
+                async with websockets.connect(DISCORD_GATEWAY) as ws:
+                    hello = _json.loads(await ws.recv())
+                    interval = hello.get("d", {}).get("heartbeat_interval", 41250) / 1000.0
+                    identify = {
+                        "op": 2,
+                        "d": {
+                            "token": self.client.token,
+                            "intents": self.intents,
+                            "properties": {
+                                "os": "linux",
+                                "browser": "muse-swarm",
+                                "device": "muse-swarm",
+                            },
+                        },
+                    }
+                    await ws.send(_json.dumps(identify))
+                    hb_task = asyncio.create_task(self._heartbeat(ws, interval))
+                    try:
+                        async for raw in ws:
+                            if self._stop.is_set():
+                                break
+                            event = _json.loads(raw)
+                            op = event.get("op")
+                            if op == 0:  # dispatch
+                                self._handle_dispatch(event)
+                            elif op == 7:  # reconnect
+                                break
+                            elif op == 9:  # invalid session
+                                break
+                    finally:
+                        hb_task.cancel()
+                backoff = 1.0
+            except Exception:
+                if self._stop.is_set():
+                    break
+                logger.exception("Discord Gateway 断开，%.1f 秒后重连", backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(60.0, backoff * 2)
+        self._ready.clear()
+
+    async def _heartbeat(self, ws: Any, interval: float) -> None:
+        import json as _json
+        while not self._stop.is_set():
+            await asyncio.sleep(interval)
+            try:
+                await ws.send(_json.dumps({"op": 1, "d": None}))
+            except Exception:
+                return
+
+    def _handle_dispatch(self, event: dict[str, Any]) -> None:
+        name = event.get("t")
+        data = event.get("d") or {}
+        if name == "READY":
+            user = data.get("user") or {}
+            self._self_id = str(user.get("id") or "")
+            logger.info("Discord Gateway 已连接：%s", user.get("username") or self._self_id)
+            self._ready.set()
+            return
+        if name != "MESSAGE_CREATE":
+            return
+        author = data.get("author") or {}
+        if str(author.get("id") or "") == self._self_id:
+            return
+        normalized = normalize_discord_message(data, self_id=self._self_id)
+        try:
+            self.on_message(normalized)
+        except Exception:
+            logger.exception("处理 Discord 消息失败 id=%s", data.get("id"))
