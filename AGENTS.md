@@ -411,6 +411,15 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 - @ 的时候要选用户，不要选身份组。身份组不是 bot，@ 了也不会让对应的 Muse 收到。
 - 多人 @ 时，认领只作用于「认领」前面最近的那个被 @ 的人。「@Muse 1 你让 @Muse 2 认领组员」只会让 Muse 2 认领，已经是组长的 Muse 1 不会再认一遍组员。
 
+### Discord 特权 Intent
+
+每个 bot 都要在 Developer Portal → Bot → Privileged Gateway Intents 打开：
+
+- **Message Content Intent**：不开的话，没 @ 本 bot 的消息正文是空的。多 Muse 协作必须开，否则只能看到 @ 自己的消息。
+- **Server Members Intent**：组长认领时拉成员列表需要它。不开会 403，代码会退回用最近发言的人。
+
+两个都要在 Portal 打开，代码里已经请求了。如果日志出现 4014，就是 Portal 没开。
+
 ### Discord 成员列表与组长邀请
 
 组长认领后会尝试邀请其他成员。Discord 的 `/guilds/{id}/members` 需要在 Developer Portal 打开 **Server Members Intent**（特权 intent）。没开时接口返回 403，代码会退回用频道最近发言的人。

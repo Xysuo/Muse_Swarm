@@ -422,8 +422,8 @@ def _allowed_mentions(mentions: list[dict[str, Any]] | None) -> dict[str, Any] |
 class DiscordGateway:
     """Always-on Gateway listener using websockets. Feeds normalized messages to a callback.
 
-    Runs in its own thread. Reconnects on disconnect. Holds the token.
-    Same approach as muse-discord: no discord.py, just websockets + REST.
+    Runs in its own thread. Reconnects on disconnect and resumes the session when
+    Discord allows it. Holds the token. Same approach as muse-discord: no discord.py.
     """
 
     def __init__(
@@ -440,6 +440,9 @@ class DiscordGateway:
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._self_id: str = ""
+        self._session_id: str = ""
+        self._seq: int | None = None
+        self._acked = True
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -482,19 +485,30 @@ class DiscordGateway:
                 async with websockets.connect(DISCORD_GATEWAY, **connect_kwargs) as ws:
                     hello = _json.loads(await ws.recv())
                     interval = hello.get("d", {}).get("heartbeat_interval", 41250) / 1000.0
-                    identify = {
-                        "op": 2,
-                        "d": {
-                            "token": self.client.token,
-                            "intents": self.intents,
-                            "properties": {
-                                "os": "linux",
-                                "browser": "muse-swarm",
-                                "device": "muse-swarm",
+                    if self._session_id and self._seq is not None:
+                        payload = {
+                            "op": 6,
+                            "d": {
+                                "token": self.client.token,
+                                "session_id": self._session_id,
+                                "seq": self._seq,
                             },
-                        },
-                    }
-                    await ws.send(_json.dumps(identify))
+                        }
+                    else:
+                        payload = {
+                            "op": 2,
+                            "d": {
+                                "token": self.client.token,
+                                "intents": self.intents,
+                                "properties": {
+                                    "os": "linux",
+                                    "browser": "muse-swarm",
+                                    "device": "muse-swarm",
+                                },
+                            },
+                        }
+                    await ws.send(_json.dumps(payload))
+                    self._acked = True
                     hb_task = asyncio.create_task(self._heartbeat(ws, interval))
                     try:
                         async for raw in ws:
@@ -502,18 +516,32 @@ class DiscordGateway:
                                 break
                             event = _json.loads(raw)
                             op = event.get("op")
-                            if op == 0:  # dispatch
+                            seq = event.get("s")
+                            if isinstance(seq, int):
+                                self._seq = seq
+                            if op == 0:
                                 self._handle_dispatch(event)
+                            elif op == 1:  # gateway requested heartbeat
+                                await ws.send(_json.dumps({"op": 1, "d": self._seq}))
                             elif op == 7:  # reconnect
+                                logger.info("Discord 要求重连")
                                 break
                             elif op == 9:  # invalid session
+                                self._session_id = ""
+                                self._seq = None
+                                logger.warning("Discord 会话失效，将重新 Identify")
                                 break
+                            elif op == 11:  # heartbeat ACK
+                                self._acked = True
                     finally:
                         hb_task.cancel()
                 backoff = 1.0
-            except Exception:
+            except Exception as exc:
                 if self._stop.is_set():
                     break
+                msg = str(exc)
+                if "4014" in msg:
+                    logger.error("Discord 拒绝特权 intent（4014）。请在 Developer Portal 打开 Message Content Intent 和 Server Members Intent")
                 logger.exception("Discord Gateway 断开，%.1f 秒后重连", backoff)
                 await asyncio.sleep(backoff)
                 backoff = min(60.0, backoff * 2)
@@ -521,12 +549,22 @@ class DiscordGateway:
 
     async def _heartbeat(self, ws: Any, interval: float) -> None:
         import json as _json
+        # First heartbeat after a random fraction of the interval.
+        await asyncio.sleep(interval * 0.5)
         while not self._stop.is_set():
-            await asyncio.sleep(interval)
+            if not self._acked:
+                logger.warning("Discord 心跳未 ACK，断开重连")
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+                return
+            self._acked = False
             try:
-                await ws.send(_json.dumps({"op": 1, "d": None}))
+                await ws.send(_json.dumps({"op": 1, "d": self._seq}))
             except Exception:
                 return
+            await asyncio.sleep(interval)
 
     def _handle_dispatch(self, event: dict[str, Any]) -> None:
         name = event.get("t")
@@ -534,7 +572,12 @@ class DiscordGateway:
         if name == "READY":
             user = data.get("user") or {}
             self._self_id = str(user.get("id") or "")
+            self._session_id = str(data.get("session_id") or "")
             logger.info("Discord Gateway 已连接：%s", user.get("username") or self._self_id)
+            self._ready.set()
+            return
+        if name == "RESUMED":
+            logger.info("Discord 会话已恢复")
             self._ready.set()
             return
         if name != "MESSAGE_CREATE":
@@ -542,6 +585,11 @@ class DiscordGateway:
         author = data.get("author") or {}
         if str(author.get("id") or "") == self._self_id:
             return
+        content = str(data.get("content") or "")
+        mentions = data.get("mentions") or []
+        mentioned = any(str(m.get("id") or "") == self._self_id for m in mentions if isinstance(m, dict))
+        if not content and not mentioned:
+            logger.info("收到空内容消息 id=%s（可能未开 Message Content Intent，只有 @ 本 bot 的消息才有正文）", data.get("id"))
         normalized = normalize_discord_message(data, self_id=self._self_id)
         try:
             self.on_message(normalized)

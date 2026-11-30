@@ -91,7 +91,8 @@ class DiscordRunner:
     def _run_poll_loop(self) -> None:
         """REST polling fallback when Gateway WebSocket is blocked by proxy."""
         interval = max(2.0, float(self.settings.poll_interval_seconds or 5))
-        seen: set[str] = set()
+        # Persist last seen so a restart does not reprocess the backlog.
+        seen: set[str] = set(self.state.data.get("discord_seen") or [])
         logger.info("Discord REST 轮询启动，间隔 %.1f 秒", interval)
         try:
             while not self._stop:
@@ -104,11 +105,14 @@ class DiscordRunner:
                         continue
                     for msg in reversed(messages):
                         mid = str(msg.get("id") or "")
-                        if not mid or mid in seen:
+                        author = (msg.get("from") or {}).get("user") or {}
+                        if not mid or mid in seen or author.get("id") == self.handler.self_id:
                             continue
                         seen.add(mid)
                         if len(seen) > 500:
                             seen = set(list(seen)[-300:])
+                        self.state.data["discord_seen"] = list(seen)
+                        self.state.save()
                         try:
                             self.handler.handle(msg, ref.team_id, ref.channel_id, now=datetime.now(timezone.utc))
                         except Exception:
