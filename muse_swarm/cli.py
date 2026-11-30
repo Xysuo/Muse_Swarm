@@ -16,6 +16,7 @@ from muse_swarm.ops import (
     OpsError,
     Runtime,
     format_roster,
+    format_standup,
     parse_sub_spec,
     resolve_channel,
     role_assign,
@@ -233,6 +234,9 @@ def _add_work_parsers(sub: argparse._SubParsersAction) -> None:
     inbox.add_argument("--ack", default="")
 
     roster = sub.add_parser("roster", help="查看本频道 role 名册")
+    standup = sub.add_parser("standup", help="生成并可选发布团队状态")
+    _add_channel_flags(standup)
+    standup.add_argument("--post", action="store_true", help="把状态发到频道")
     _add_channel_flags(roster)
 
     role = sub.add_parser("role", help="组长查看或分配组员 role")
@@ -398,6 +402,14 @@ def _work_command(args: argparse.Namespace) -> int:
             return _inbox_command(runtime, team_id, channel_id, args.ack)
         if args.command == "roster":
             _print_roster(runtime, team_id, channel_id)
+            return 0
+        if args.command == "standup":
+            board = format_standup(runtime, team_id, channel_id)
+            print(board)
+            if args.post:
+                from muse_swarm.ops import send
+                send(runtime, team_id, channel_id, board, [], "new")
+                print("已发到频道")
             return 0
         if args.command == "role":
             if args.role_cmd == "list":

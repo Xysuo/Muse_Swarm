@@ -608,6 +608,41 @@ def send(
     return "new"
 
 
+
+def format_standup(rt: Runtime, team_id: str, channel_id: str) -> str:
+    """Readable team board: who has what role, and open task status."""
+    roster = rt.state.roster_of(team_id, channel_id)
+    lines = ["【团队状态】"]
+    if not roster:
+        lines.append("名册空。")
+    else:
+        lines.append("成员：")
+        for person in roster:
+            name = person.get("displayName") or person.get("id") or "?"
+            role = person.get("role") or "-"
+            spec = person.get("specialty") or ""
+            extra = f"，专长 {spec}" if spec else ""
+            lines.append(f"- {name}（{role}{extra}）")
+    tasks = [
+        task for team, channel, task in rt.state.iter_tasks()
+        if team == team_id and channel == channel_id and task.get("status") != "closed"
+    ]
+    if not tasks:
+        lines.append("当前没有进行中的任务。")
+    else:
+        lines.append("进行中：")
+        for task in tasks[:5]:
+            tid = str(task.get("id") or "")[:8]
+            title = str(task.get("title") or tid)
+            lines.append(f"- {title}")
+            for sub in task.get("subtasks") or []:
+                status = sub.get("status") or "?"
+                who = sub.get("assignee_name") or sub.get("assignee_id") or "未分配"
+                lines.append(f"  · {sub.get('title') or sub.get('id')} → {who} [{status}]")
+    lines.append("需要帮忙的直接 @ 对应角色。")
+    return "\n".join(lines)
+
+
 def format_roster(rt: Runtime, team_id: str, channel_id: str) -> list[dict[str, Any]]:
     return rt.state.roster_of(team_id, channel_id)
 
