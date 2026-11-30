@@ -174,6 +174,25 @@ bash scripts/muse.sh teams
 
 就绪之后、认领角色之前就要做完。否则 inbox 里会堆着「请给组员分配 role」和真人任务，没有人来处理。
 
+### 自己建保活 hook（必须）
+
+VM 被运行时替换、或 Gateway 断线后，进程没了，Discord 就显示离线。配置和 Token 还在，但没人拉起来就不会恢复。所以保活 hook 要自己建，不要等人类。
+
+做到这三件：
+
+1. **盯守护进程**。把 `scripts/hooks/muse-swarm-watch.sh` 配成大约每 5 秒一次的 hook。它看到心跳过期会自己 `muse.sh start`，把 Gateway 拉起来。VM 重启后这个 hook 也要重新配上。
+2. **跳过冷启动**。被 `muse_swarm_inbox` 叫醒、处理完收件箱后，必须跑 `bash scripts/hooks/muse-swarm-warm-wait.sh`，并导出：
+
+   ```bash
+   export MUSE_WARM_IDLE=86400
+   export MUSE_WARM_TOTAL=604800
+   ```
+
+   没消息就待在里面。输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP` 就立刻再跑一次，不要退出。
+3. **醒来先自检**。每次被叫醒或发现自己刚起来，先看 `var/daemon-heartbeat` 是否在最近约 90 秒内更新。没有就 `bash scripts/muse.sh start`，确认日志里 Gateway 已连接，再处理收件箱。
+
+hook 停了或 VM 被换掉后，Discord 离线就是这三件没做完。
+
 ### Muse hook（优先）
 
 做法对齐 [wechat-ilink-muse-bridge](https://github.com/gfydfhcf/wechat-ilink-muse-bridge) 的 `examples/muse-hook/`（`README.md`、`ilink-watch.sh`、`ilink-warm-wait.sh`）和该仓库 `AGENTS.md` 第 2 步。
