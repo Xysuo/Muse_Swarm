@@ -9,8 +9,8 @@ set -uo pipefail
 STATE_DIR=${MUSE_HOOK_STATE_DIR:-${MUSE_HOOK_STATE:-$HOME/hooks/state}}
 WARM=$STATE_DIR/muse-swarm-warm.json
 PENDING=$STATE_DIR/muse-swarm-pending.json
-IDLE=${MUSE_WARM_IDLE:-180}
-TOTAL=${MUSE_WARM_TOTAL:-1800}
+IDLE=${MUSE_WARM_IDLE:-86400}
+TOTAL=${MUSE_WARM_TOTAL:-604800}
 POLL=${MUSE_WARM_POLL:-5}
 mkdir -p "$STATE_DIR"
 

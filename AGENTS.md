@@ -196,7 +196,14 @@ bash scripts/muse.sh teams
 1. 认领批次。`mv "$MUSE_HOOK_STATE_DIR/muse-swarm-pending.json" "$MUSE_HOOK_STATE_DIR/muse-swarm-processing.json"`，然后立刻 `touch` 这个 processing 文件。处理期间大约每 60 秒再 `touch` 一次，包括在等模型、等子步骤的时候。不续租的话，hook 按文件 ctime 算，超过 10 分钟且 pending 为空就会把批次退回再叫醒一次。pending 里已经有下一批时不回收，避免把新批次覆盖掉。
 2. 按 `processing` 里的事件 id 运行 `bash scripts/muse.sh inbox`，再按自己在各频道的 role 处理。组长：先在原线程 `send --reply` 确认已接单；组员还没有 role 就先 `role assign`，再拆分派活、跟进催促、汇总交付。组员：先在原线程 `task ack` 接单，中途 `task progress`，卡住或做完用 `task blocked` / `task report` 新开一条，需要同事就 `task request`。
 3. 每条处理完执行 `bash scripts/muse.sh inbox --ack <事件 id>`。这批都确认后删除 processing 文件。
-4. 运行 `bash scripts/hooks/muse-swarm-warm-wait.sh`。它让这次醒来的 worker 先不退出，下一条消息直接接着处理，跳过冷启动。默认空闲 180 秒、总上限 1800 秒。要更不容易冷启动，把 `MUSE_WARM_IDLE` 调大（例如 900）或把 `MUSE_WARM_TOTAL` 调大（例如 7200）。输出 `NEW_MESSAGES` 就再认领新批次，不要把长上下文重读一遍。输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP` 就安静结束，不要给人类发消息。
+4. **必须**运行 `bash scripts/hooks/muse-swarm-warm-wait.sh`，不要处理完就退出。没消息时就待在这个脚本里保活，下一条直接接着处理，跳过冷启动。默认空闲 86400 秒（24 小时）、总上限 604800 秒（7 天）。启动前导出：
+
+   ```bash
+   export MUSE_WARM_IDLE=86400
+   export MUSE_WARM_TOTAL=604800
+   ```
+
+   输出 `NEW_MESSAGES` 就再认领新批次，不要把长上下文重读一遍。输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP` 就立刻再跑一次本脚本，不要退出、不要给人类发消息。
 
 守护进程心跳过期时，hook 先尝试自己拉起：后台执行 `scripts/muse.sh start`，用单独的锁避免重复启动，5 分钟内最多 3 次。启动成功就不再叫醒人类。只有启动失败或超过次数，才 `wake muse_swarm_daemon_down`，并且只说一次。心跳恢复后 `muse_swarm_daemon_recovered` 报一句已恢复即可。
 
@@ -467,7 +474,7 @@ Gateway 实时只保证「收到」。处理是另一个进程（worker），可
 
 现在起作用的是 inbox hook（`scripts/hooks/muse-swarm-watch.sh` 或你自己的 Discord 收件箱 hook），不绑平台，每几秒扫一次收件箱。切到 Discord 后如果停了，消息进收件箱但没人被叫。
 
-感觉慢通常是 worker 冷启动（大约 3 分钟），不是 hook 那几秒。处理完跑 `muse-swarm-warm-wait.sh` 就能让下一条跳过冷启动；把 `MUSE_WARM_IDLE` 调大可以让热态保持更久。自然语言任务以 `mention` 事件进收件箱，worker 醒来后自己认出来再拆、再派。
+感觉慢通常是 worker 冷启动，不是 hook 那几秒。处理完必须跑 `muse-swarm-warm-wait.sh` 保活（默认 24 小时空闲 / 7 天总上限），没消息就待着，不要退出。自然语言任务以 `mention` 事件进收件箱，worker 醒来后自己认出来再拆、再派。
 
 ### Discord 任务派发
 
