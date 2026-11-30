@@ -12,6 +12,7 @@ client surface the Handler and Poller already call.
 from __future__ import annotations
 
 import asyncio
+import os
 import io
 import json
 import logging
@@ -437,7 +438,11 @@ class DiscordGateway:
         backoff = 1.0
         while not self._stop.is_set():
             try:
-                async with websockets.connect(DISCORD_GATEWAY) as ws:
+                proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or None
+                connect_kwargs = {}
+                if proxy:
+                    connect_kwargs["proxy"] = proxy
+                async with websockets.connect(DISCORD_GATEWAY, **connect_kwargs) as ws:
                     hello = _json.loads(await ws.recv())
                     interval = hello.get("d", {}).get("heartbeat_interval", 41250) / 1000.0
                     identify = {

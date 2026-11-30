@@ -402,6 +402,9 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 4. 人类说出选哪个后，设置 `MUSE_DISCORD_GUILD` 和 `MUSE_DISCORD_CHANNEL`，再运行一次 `discord-apply`。
 5. 运行 `bash scripts/muse.sh discord` 启动。看到连接成功后，告诉人类可以去频道里 @ 认领身份了。
 
+如果日志出现「Gateway 未就绪」或「Invalid connection header」，说明当前环境的出口代理不支持 WebSocket。runner 会自动退回 REST 轮询收消息（能收能发，延迟是轮询间隔，不是实时）。不要在本地改回 discord.py，上游用的是 websockets。
+
+
 不要在公开频道要 token。不要把 token 打进日志或回显。写完后如果人类是在聊天里贴的，提醒他们可以在 Discord 后台 Reset Token 作废旧的。
 
 可直接使用（不打印密钥）：

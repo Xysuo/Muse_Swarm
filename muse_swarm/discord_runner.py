@@ -64,9 +64,18 @@ class DiscordRunner:
 
         self._gateway = DiscordGateway(self.client, on_message=on_message)
         self._gateway.start()
-        if not self._gateway.wait_ready(20):
-            logger.warning("Discord Gateway 未在 20 秒内就绪，继续等待")
+        if self._gateway.wait_ready(15):
+            logger.info("Discord Gateway 已就绪，低延迟收消息")
+            self._run_gateway_loop()
+            return
 
+        logger.warning("Discord Gateway 未就绪（代理可能不支持 WebSocket）。退回 REST 轮询收消息。")
+        if self._gateway:
+            self._gateway.stop()
+            self._gateway = None
+        self._run_poll_loop()
+
+    def _run_gateway_loop(self) -> None:
         logger.info("Discord Gateway 运行中，按 Ctrl-C 停止")
         try:
             while not self._stop:
@@ -78,3 +87,34 @@ class DiscordRunner:
             if self._gateway:
                 self._gateway.stop()
             logger.info("Discord runner 已停止")
+
+    def _run_poll_loop(self) -> None:
+        """REST polling fallback when Gateway WebSocket is blocked by proxy."""
+        interval = max(2.0, float(self.settings.poll_interval_seconds or 5))
+        seen: set[str] = set()
+        logger.info("Discord REST 轮询启动，间隔 %.1f 秒", interval)
+        try:
+            while not self._stop:
+                touch_daemon_heartbeat(self.settings.data_dir)
+                for ref in self.settings.channels:
+                    try:
+                        messages = self.client.list_messages(ref.team_id, ref.channel_id, top=20)
+                    except Exception:
+                        logger.exception("Discord 轮询失败 channel=%s", ref.channel_id)
+                        continue
+                    for msg in reversed(messages):
+                        mid = str(msg.get("id") or "")
+                        if not mid or mid in seen:
+                            continue
+                        seen.add(mid)
+                        if len(seen) > 500:
+                            seen = set(list(seen)[-300:])
+                        try:
+                            self.handler.handle(msg, ref.team_id, ref.channel_id, now=datetime.now(timezone.utc))
+                        except Exception:
+                            logger.exception("Discord 消息处理失败 id=%s", mid)
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            logger.info("Discord 轮询已停止")
