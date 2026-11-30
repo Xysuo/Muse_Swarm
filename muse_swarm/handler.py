@@ -881,6 +881,10 @@ class Handler:
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
         )
+        if self.wake_command:
+            logger.info("收件箱事件已写并叫醒 kind=%s id=%s", kind, message_id)
+        else:
+            logger.info("收件箱事件已写，等待 hook 叫醒 kind=%s id=%s", kind, message_id)
 
     def _apply_member_update(
         self,
