@@ -78,13 +78,30 @@ def choose_delivery(mode: str, thread: dict[str, Any] | None, limits: GuardSetti
     return "reply"
 
 
-def resolve_channel(settings: Settings, team_id: str, channel_id: str) -> tuple[str, str]:
+def resolve_channel(
+    settings: Settings,
+    team_id: str,
+    channel_id: str,
+    *,
+    state: Any = None,
+    task_id: str = "",
+) -> tuple[str, str]:
     if team_id and channel_id:
         return team_id, channel_id
     if len(settings.channels) == 1:
         channel = settings.channels[0]
         return channel.team_id, channel.channel_id
-    raise OpsError("请指定 --team 和 --channel")
+    # Multiple channels: if the task id lives in exactly one, use that.
+    if state is not None and task_id:
+        hits = [
+            (team, channel)
+            for team, channel, task in state.iter_tasks()
+            if str(task.get("id") or "") == task_id
+        ]
+        unique = {(team, channel) for team, channel in hits}
+        if len(unique) == 1:
+            return hits[0]
+    raise OpsError("有多个频道，请指定 --team 和 --channel")
 
 
 def parse_sub_spec(raw: str) -> dict[str, Any]:

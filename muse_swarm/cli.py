@@ -567,7 +567,10 @@ def _work_command(args: argparse.Namespace) -> int:
         self_id = str(state.data.get("self_id") or "")
         if not self_id:
             raise OpsError("还不知道本机账号。请先 login 并 start，让守护进程记下自己的 id。")
-        team_id, channel_id = resolve_channel(settings, args.team, args.channel)
+        task_id = str(getattr(args, "task_id", "") or getattr(args, "task", "") or "")
+        team_id, channel_id = resolve_channel(
+            settings, args.team, args.channel, state=state, task_id=task_id
+        )
         graph = None
         needs_graph = args.command in {"send", "resync", "debug-message", "standup", "upload"} or (
             args.command == "task" and args.task_cmd != "show"

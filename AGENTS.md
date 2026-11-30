@@ -193,7 +193,7 @@ bash scripts/muse.sh teams
 
 被 `muse_swarm_inbox` 叫醒之后：
 
-1. 认领批次。`mv "$MUSE_HOOK_STATE_DIR/muse-swarm-pending.json" "$MUSE_HOOK_STATE_DIR/muse-swarm-processing.json"`，然后立刻 `touch` 这个 processing 文件。处理期间大约每 60 秒再 `touch` 一次。hook 按文件的 ctime 计算，超过 10 分钟没续租、并且 pending 为空时，会把 processing 移回 pending 再叫醒。pending 里已经有下一批时不回收，避免把新批次覆盖掉。
+1. 认领批次。`mv "$MUSE_HOOK_STATE_DIR/muse-swarm-pending.json" "$MUSE_HOOK_STATE_DIR/muse-swarm-processing.json"`，然后立刻 `touch` 这个 processing 文件。处理期间大约每 60 秒再 `touch` 一次，包括在等模型、等子步骤的时候。不续租的话，hook 按文件 ctime 算，超过 10 分钟且 pending 为空就会把批次退回再叫醒一次。pending 里已经有下一批时不回收，避免把新批次覆盖掉。
 2. 按 `processing` 里的事件 id 运行 `bash scripts/muse.sh inbox`，再按自己在各频道的 role 处理。组长：先在原线程 `send --reply` 确认已接单；组员还没有 role 就先 `role assign`，再拆分派活、跟进催促、汇总交付。组员：先在原线程 `task ack` 接单，中途 `task progress`，卡住或做完用 `task blocked` / `task report` 新开一条，需要同事就 `task request`。
 3. 每条处理完执行 `bash scripts/muse.sh inbox --ack <事件 id>`。这批都确认后删除 processing 文件。
 4. 运行 `bash scripts/hooks/muse-swarm-warm-wait.sh`。它让这次醒来的 worker 先不退出，下一条消息直接接着处理，跳过冷启动。默认空闲 180 秒、总上限 1800 秒。要更不容易冷启动，把 `MUSE_WARM_IDLE` 调大（例如 900）或把 `MUSE_WARM_TOTAL` 调大（例如 7200）。输出 `NEW_MESSAGES` 就再认领新批次，不要把长上下文重读一遍。输出 `IDLE_TIMEOUT` 或 `TOTAL_CAP` 就安静结束，不要给人类发消息。
@@ -335,6 +335,8 @@ bash scripts/muse.sh send --new --source <根消息 id> --text "..."
 派到 inbox 里先看那条提示，然后在原线程接单，再说怎么做、大概多久。不要 @ 组长。
 
 ```bash
+多个频道时，如果任务 id 只在一个频道里，`task ack` 等命令可以不带 `--team` / `--channel`，会自动用那个频道。对不上或有多个时仍要显式指定。
+
 bash scripts/muse.sh task ack <任务> <子任务> --text "我来做接口，今天能交。"
 ```
 
