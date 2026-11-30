@@ -39,7 +39,7 @@ from muse_swarm.state import StateStore
 logger = get_logger()
 
 MENTION_LIMIT = 20
-_HUMAN_IDENTITIES = {"aadUser", "personalMicrosoftAccountUser"}
+_HUMAN_IDENTITIES = {"aadUser", "personalMicrosoftAccountUser", "discordUser"}
 
 
 class Handler:
@@ -288,6 +288,14 @@ class Handler:
         if intent.kind == ASSIGN_MEMBER:
             return self._claim_member(team_id, channel_id, root_id, thread, sender, now)
         if claim is not None and claim.kind == "order":
+            # Only the Muse nearest to the 认领 verb should take the order.
+            # 「@Muse 1 你让 @Muse 2 认领组员」 should not make Muse 1 claim member.
+            if not self._order_targets_self(text, mentions, claim):
+                return "observed_order"
+            # A leader should not demote itself on a casual member claim.
+            if claim.role == "member" and self.state.role_of(team_id, channel_id) == "leader":
+                logger.info("已是组长，忽略组员认领 id=%s", message.get("id"))
+                return "ignored_leader_demotion"
             return self._claim_ordered_role(
                 team_id, channel_id, root_id, thread, sender, now, claim.role, claim.specialty
             )
@@ -776,6 +784,39 @@ class Handler:
             text=text,
             task_id=root_id,
         )
+
+    def _order_targets_self(self, text: str, mentions: list[Any], claim: Any) -> bool:
+        """True when this Muse is the intended target of a 认领 order.
+
+        If several people are @-mentioned, the order applies to the one whose
+        mention sits nearest before the 认领 verb. 「@Muse 1 你让 @Muse 2 认领组员」
+        targets Muse 2, not Muse 1. A lone mention of this Muse also counts.
+        """
+        from muse_swarm.mentions import html_to_text
+        plain = html_to_text(text or "")
+        # Find the 认领 that produced this claim.
+        idx = plain.find("认领")
+        if idx < 0:
+            return mentions_user({"mentions": mentions}, self.self_id)
+        # Collect mention positions. Graph messages use <at id="N">; Discord
+        # normalizes those to the same form. Also accept plain @Name.
+        people = _mentioned_people(mentions)
+        if not people:
+            return False
+        # Prefer the mention whose label appears latest before 认领.
+        best_id = ""
+        best_pos = -1
+        for user_id, name in people:
+            pos = plain.rfind(name, 0, idx)
+            if pos > best_pos:
+                best_pos = pos
+                best_id = user_id
+        if best_id:
+            return best_id == self.self_id
+        # No name found before the verb; if only one person was mentioned, use them.
+        if len(people) == 1:
+            return people[0][0] == self.self_id
+        return False
 
     def _claim_ordered_role(
         self,

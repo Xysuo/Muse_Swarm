@@ -21,6 +21,7 @@ usage() {
     discord     Discord Gateway 模式（需已配置 discord_token）
     discord-apply  从环境变量写入 Discord 配置（不打印密钥）
     discord-list   列出服务器和频道名称，供人类选择
+    discord-authors 列出频道最近发言的人，供写入 owners
     stop        停止后台轮询
     status      查看是否在运行
     foreground  前台运行，日志直接打在终端
@@ -81,7 +82,7 @@ case "$cmd" in
     need_venv
     exec "$PY" -u -m muse_swarm run
     ;;
-  discord|discord-apply|discord-list)
+  discord|discord-apply|discord-list|discord-authors)
     need_venv
     exec "$PY" -m muse_swarm "$cmd" "${@:2}"
     ;;

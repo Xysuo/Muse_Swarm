@@ -404,6 +404,13 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 
 如果日志出现「Gateway 未就绪」或「Invalid connection header」，说明当前环境的出口代理不支持 WebSocket。runner 会自动退回 REST 轮询收消息（能收能发，延迟是轮询间隔，不是实时）。不要在本地改回 discord.py，上游用的是 websockets。
 
+### Discord 身份与认领措辞
+
+- 人类身份：Discord 发来的是 `discordUser`。代码已把它加入允许指派组长的身份类型，和 Teams 的 `aadUser` 同等对待。
+- 认领措辞：「认领本频道组长」现在能正确解析成组长（会剥掉「本频道」前缀）。也可以直接说「认领组长」「认领组员」。
+- @ 的时候要选用户，不要选身份组。身份组不是 bot，@ 了也不会让对应的 Muse 收到。
+- 多人 @ 时，认领只作用于「认领」前面最近的那个被 @ 的人。「@Muse 1 你让 @Muse 2 认领组员」只会让 Muse 2 认领，已经是组长的 Muse 1 不会再认一遍组员。
+
 ### Discord 成员列表与组长邀请
 
 组长认领后会尝试邀请其他成员。Discord 的 `/guilds/{id}/members` 需要在 Developer Portal 打开 **Server Members Intent**（特权 intent）。没开时接口返回 403，代码会退回用频道最近发言的人。

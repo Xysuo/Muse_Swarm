@@ -66,6 +66,11 @@ def normalize_role(token: str) -> str:
     cleaned = (token or "").strip()
     if cleaned.endswith("身份") and len(cleaned) > 2:
         cleaned = cleaned[: -len("身份")]
+    # 「认领本频道组长」 should be 「组长」.
+    for prefix in ("本频道的", "本频道"):
+        if cleaned.startswith(prefix) and len(cleaned) > len(prefix):
+            cleaned = cleaned[len(prefix):]
+            break
     # Strip a leading particle so 「一下组员」 becomes 「组员」.
     for particle in ("一下", "一个", "个"):
         if cleaned.startswith(particle) and len(cleaned) > len(particle):
