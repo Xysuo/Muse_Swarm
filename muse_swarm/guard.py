@@ -2,6 +2,10 @@
 
 Threads are isolated by their state object. This module does not look at other
 threads. Lock, ping-pong, round cap, and timeout each stop further replies.
+
+Timeout is based on the newer of chat activity and task activity: a long-running
+task that posts progress (or is updated in state) stays open even when the
+channel is quiet. Pure silence with no task updates still times out.
 """
 
 from __future__ import annotations
@@ -33,6 +37,16 @@ def parse_dt(value: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed
+
+
+def activity_anchor(thread: dict[str, Any]) -> datetime | None:
+    """Newest signal that the session is still alive (chat or task progress)."""
+    candidates = [
+        parse_dt(thread.get("last_task_activity")),
+        parse_dt(thread.get("last_activity")),
+    ]
+    present = [item for item in candidates if item is not None]
+    return max(present) if present else None
 
 
 def evaluate(
@@ -74,7 +88,7 @@ def _limit_reason(
     count_pingpong: bool = True,
 ) -> str | None:
     timeout = int(thread.get("timeout_seconds") or limits.thread_timeout_seconds)
-    last = parse_dt(thread.get("last_activity"))
+    last = activity_anchor(thread)
     if last is not None and (now - last).total_seconds() > timeout:
         return "timeout"
     if int(thread.get("reply_count") or 0) >= limits.max_replies_per_thread:
@@ -97,12 +111,33 @@ def record_reply(
 
     ``count_thread`` is for messages that stay in this thread. A new channel
     message can still record a typed ping-pong event without spending a reply.
+    Chat-only activity does not set ``last_task_activity``.
     """
     if count_thread:
         thread["reply_count"] = int(thread.get("reply_count") or 0) + 1
     if count_pingpong:
         _remember_pingpong(thread, peer_id, kind, now)
     thread["last_activity"] = now.isoformat()
+
+
+def record_task_activity(
+    thread: dict[str, Any],
+    now: datetime,
+    *,
+    reset_reply_count: bool = True,
+) -> None:
+    """Mark real task progress so idle timeout (and reply-round pressure) ease.
+
+    Does not reopen a blocked or locked thread; the original requester must @
+    again. Safe to call on every assign / ack / progress / report / deliver.
+    """
+    if thread.get("locked") or thread.get("blocked_reason"):
+        return
+    stamp = now.isoformat()
+    thread["last_task_activity"] = stamp
+    thread["last_activity"] = stamp
+    if reset_reply_count:
+        thread["reply_count"] = 0
 
 
 def pingpong_over_limit(
@@ -192,7 +227,7 @@ def can_reopen(thread: dict[str, Any], sender_id: str | None, now: datetime, lim
     if thread.get("locked") or thread.get("blocked_reason"):
         return True
     timeout = int(thread.get("timeout_seconds") or limits.thread_timeout_seconds)
-    last = parse_dt(thread.get("last_activity"))
+    last = activity_anchor(thread)
     if last is not None and (now - last).total_seconds() > timeout:
         return True
     return False
@@ -205,7 +240,9 @@ def reopen(thread: dict[str, Any], now: datetime) -> None:
     thread["notice_sent"] = False
     thread["reply_count"] = 0
     thread["pingpong"] = {}
-    thread["last_activity"] = now.isoformat()
+    stamp = now.isoformat()
+    thread["last_activity"] = stamp
+    thread["last_task_activity"] = stamp
 
 
 def lock_thread(thread: dict[str, Any], now: datetime) -> None:
