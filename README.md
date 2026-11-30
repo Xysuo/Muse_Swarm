@@ -229,14 +229,17 @@ bash scripts/setup.sh
 测试不需要真实租户，Graph 全部是假的。
 
 
+
 ## Discord 通道（可选）
 
-把 Discord 当传输层时，每个 Muse 用自己的 bot token 进同一个频道。Gateway 实时收消息，角色认领、inbox、防循环仍走现有逻辑。
+人类只在 Discord 开发者后台建 Application、开 Message Content Intent、复制 token、用邀请链接把 bot 拉进服务器。**不必登录 Muse 的电脑改文件**。
 
-`config.json` 设 `platform` 为 `discord`，填 `discord_token` 和 `discord_guild_id`，`channels` 里 `team_id` 填服务器 ID、`channel_id` 填频道 ID。然后：
+Muse 用安全输入收取 token 后运行：
 
 ```bash
-bash scripts/muse.sh discord
+bash scripts/muse.sh discord-apply    # 从环境变量写入 config.json，不打印密钥
+bash scripts/muse.sh discord-list     # 列出服务器和频道名称，供选择
+bash scripts/muse.sh discord          # 启动 Gateway
 ```
 
-需要在 Discord 开发者后台开启 Message Content Intent，并给 bot Send Messages / Read Message History / Attach Files 权限。
+`discord-apply` 读取 `MUSE_DISCORD_TOKEN`、`MUSE_DISCORD_GUILD`、`MUSE_DISCORD_CHANNEL`。人类说出服务器名和频道名后，由 Muse 写入对应编号。

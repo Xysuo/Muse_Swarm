@@ -18,6 +18,9 @@ usage() {
     login       设备码登录，并用 Graph /me 验活
     teams       列出团队和频道编号
     start       后台轮询（约每 15 秒）
+    discord     Discord Gateway 模式（需已配置 discord_token）
+    discord-apply  从环境变量写入 Discord 配置（不打印密钥）
+    discord-list   列出服务器和频道名称，供人类选择
     stop        停止后台轮询
     status      查看是否在运行
     foreground  前台运行，日志直接打在终端
@@ -77,6 +80,10 @@ case "$cmd" in
   foreground|run)
     need_venv
     exec "$PY" -u -m muse_swarm run
+    ;;
+  discord|discord-apply|discord-list)
+    need_venv
+    exec "$PY" -m muse_swarm "$cmd" "${@:2}"
     ;;
   start)
     need_venv

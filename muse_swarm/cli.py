@@ -50,10 +50,74 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("teams", help="列出已加入的团队和频道编号")
     sub.add_parser("run", help="启动轮询守护进程")
     sub.add_parser("discord", help="以 Discord Gateway 模式运行")
+    sub.add_parser("discord-apply", help="从环境变量写入 Discord 配置（不打印密钥）")
+    sub.add_parser("discord-list", help="列出已加入的服务器和频道名称")
     _add_work_parsers(sub)
     return parser
 
 
+
+
+
+def cmd_discord_apply(args: argparse.Namespace) -> int:
+    """Write Discord settings from env into config.json. Never print the token."""
+    import json
+    import os
+    from pathlib import Path
+
+    path = Path(os.environ.get("MUSE_CONFIG") or "config.json")
+    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    token = (os.environ.get("MUSE_DISCORD_TOKEN") or "").strip()
+    guild = (os.environ.get("MUSE_DISCORD_GUILD") or "").strip()
+    channel = (os.environ.get("MUSE_DISCORD_CHANNEL") or "").strip()
+    if token:
+        data["discord_token"] = token
+        data["platform"] = "discord"
+    if guild:
+        data["discord_guild_id"] = guild
+    if channel and guild:
+        channels = data.get("channels") or []
+        channels = [c for c in channels if not (isinstance(c, dict) and c.get("channel_id") == channel)]
+        channels.append({"team_id": guild, "channel_id": channel})
+        data["channels"] = channels
+    elif channel:
+        data.setdefault("channels", [])
+        if data["channels"]:
+            data["channels"][0]["channel_id"] = channel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+    print("已写入 config.json（不打印具体值）")
+    return 0
+
+
+def cmd_discord_list(args: argparse.Namespace) -> int:
+    """List guilds and text channels by name so the human can pick."""
+    from muse_swarm.discord_client import DiscordClient
+
+    settings = load_settings()
+    if not settings.discord_token:
+        print("缺少 discord_token。先用安全输入设置 MUSE_DISCORD_TOKEN，再运行 discord-apply。", file=sys.stderr)
+        return 1
+    client = DiscordClient(settings.discord_token)
+    try:
+        guilds = client.list_joined_teams()
+    except Exception as exc:
+        print(f"读取服务器失败：{exc}", file=sys.stderr)
+        return 1
+    if not guilds:
+        print("当前 bot 没有加入任何服务器。请先用邀请链接把 bot 拉进目标服务器。")
+        return 0
+    for g in guilds:
+        print(f"服务器: {g['displayName']}  guild_id={g['id']}")
+        try:
+            channels = client.list_channels(g["id"])
+        except Exception as exc:
+            print(f"  频道读取失败：{exc}")
+            continue
+        for c in channels:
+            print(f"  频道: {c['displayName']}  channel_id={c['id']}")
+    return 0
 
 
 def cmd_discord(args: argparse.Namespace) -> int:
@@ -149,6 +213,10 @@ def main(argv: list[str] | None = None) -> int:
             return login()
         if args.command == "teams":
             return list_teams()
+        if args.command == "discord-apply":
+            return cmd_discord_apply(args)
+        if args.command == "discord-list":
+            return cmd_discord_list(args)
         if args.command == "discord":
             return cmd_discord(args)
         if args.command == "run":

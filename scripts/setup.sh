@@ -66,3 +66,8 @@ echo "     本项目是 public client + 设备码登录，永远不要向人类�
 echo "  3. 登录后运行 bash scripts/muse.sh teams，把团队/频道名称列给人类选，由 Muse 写入。"
 echo "  4. owners 写入人类的 Azure AD 对象 ID（代码按对象 ID 精确匹配；teams 不会列出成员）。"
 echo "  5. 运行 bash scripts/muse.sh start，看到「已就绪，可以去 Teams 频道认领身份了」后再请人类去频道 @ 认领。"
+echo
+echo "若改用 Discord：人类只在 Discord 开发者后台建 bot、开 Message Content Intent、复制 token、邀请进服务器。"
+echo "  Muse 用安全输入收取后运行 bash scripts/muse.sh discord-apply 写入配置（不打印密钥），"
+echo "  再 bash scripts/muse.sh discord-list 列出名称供选择，最后 bash scripts/muse.sh discord 启动。"
+echo "  详见 AGENTS.md 的 Discord 通道一节。不要让用户登录本机改 config.json。"

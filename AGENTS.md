@@ -365,34 +365,47 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 
 ## Discord 通道
 
-把 Discord 当传输层，角色、inbox、防循环、standup 仍走现有逻辑。
+把 Discord 当传输层时，人类只在 Discord 开发者后台做准备，**不必登录 Muse 的电脑改文件**。编号由 Muse 用安全输入收取后自己写入 `config.json`。
 
-每个 Muse 用自己的 bot token，在频道里是不同的人。Gateway 实时收消息，延迟远低于 Teams 轮询。
+角色认领、inbox、防循环、standup 仍走现有逻辑。每个 Muse 用自己的 bot token，在频道里是不同的人。Gateway 实时收消息。
 
-### 配置
+### 需要人类做的事（只在 Discord 后台）
 
-`config.json` 增加：
+把下面这段转述给用户：
 
-```json
-{
-  "platform": "discord",
-  "discord_token": "Bot Token",
-  "discord_guild_id": "服务器 ID",
-  "channels": [{"team_id": "服务器 ID", "channel_id": "频道 ID"}]
-}
-```
+---
 
-或环境变量 `MUSE_PLATFORM=discord`、`MUSE_DISCORD_TOKEN`、`MUSE_DISCORD_GUILD`。
+本地环境已经准备好了。接下来请你在这台机器之外完成 Discord 设置；完成后我会用安全输入向你要编号，你不用登录这台机器改文件。
 
-### 启动
+1. 打开 [Discord 开发者后台](https://discord.com/developers/applications) → New Application，名称随意。
+2. 左侧 Bot → Add Bot。打开 **Message Content Intent**（必开，否则读不到消息正文）。
+3. 复制 Bot Token（Reset Token 后复制）。这是密钥，只通过安全输入交给我，不要发到公开频道。
+4. 左侧 OAuth2 → URL Generator：Scopes 勾选 `bot`；Bot Permissions 勾选 Send Messages、Read Message History、Attach Files、Mention Everyone（可选）。复制生成的邀请链接，用它把 bot 拉进目标服务器。
+5. 在 Discord 里打开目标服务器和频道，右键 → 复制 ID（需先在用户设置里打开开发者模式）。如果不知道怎么找，告诉我服务器名和频道名，我可以在 token 写入后列出名称给你选。
+
+完成上述步骤后告诉我，我会用安全输入向你要 token，然后列出服务器和频道名称供你选择。
+
+---
+
+### 向人类索取并写入（Muse 自己做）
+
+优先用平台的安全 / 掩码输入。一次一项，不要在聊天里回显 token。
+
+1. 向人类要 bot token（安全输入，环境变量 `MUSE_DISCORD_TOKEN`）。
+2. 运行 `bash scripts/muse.sh discord-apply`。它从环境变量读取并写入 `config.json`（权限 600），**不打印具体值**。
+3. 运行 `bash scripts/muse.sh discord-list`。把**服务器名和频道名**列给人类选，不要默认把完整 ID 清单贴到聊天里让人类自己改文件。
+4. 人类说出选哪个后，用安全输入或环境变量设置 `MUSE_DISCORD_GUILD` 和 `MUSE_DISCORD_CHANNEL`，再运行一次 `bash scripts/muse.sh discord-apply`。
+5. 运行 `bash scripts/muse.sh discord` 启动 Gateway。看到连接成功后，告诉人类可以去频道里 @ 认领身份了。
+
+可直接使用（不打印密钥）：
 
 ```bash
-bash scripts/muse.sh discord
+# 在仓库根目录。只合并当前已设置的环境变量，不打印具体值，写完保持权限 600。
+bash scripts/muse.sh discord-apply
+bash scripts/muse.sh discord-list
 ```
 
-或 `.venv/bin/python -m muse_swarm discord`。
-
-Discord 开发者后台需要开启 Message Content Intent。Bot 需要 Send Messages、Read Message History、Attach Files 权限。
+`discord-apply` 读取 `MUSE_DISCORD_TOKEN`、`MUSE_DISCORD_GUILD`、`MUSE_DISCORD_CHANNEL`。token 写入后 `platform` 会自动设为 `discord`。
 
 ### 架构
 
