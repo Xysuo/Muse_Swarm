@@ -262,7 +262,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if result.failures else 0
     if args.command == "channels":
         return _channels_command(args)
-    if args.command in {"inbox", "roster", "task", "send", "role", "resync", "debug-message"}:
+    if args.command in {"inbox", "roster", "standup", "upload", "task", "send", "role", "resync", "debug-message"}:
         return _work_command(args)
     try:
         if args.command == "login":
@@ -273,6 +273,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_discord_apply(args)
         if args.command == "discord-list":
             return cmd_discord_list(args)
+        if args.command == "discord-authors":
+            return cmd_discord_authors(args)
         if args.command == "discord":
             return cmd_discord(args)
         if args.command == "run":
@@ -574,8 +576,8 @@ def _work_command(args: argparse.Namespace) -> int:
             board = format_standup(runtime, team_id, channel_id)
             print(board)
             if args.post:
-                from muse_swarm.ops import send
-                send(runtime, team_id, channel_id, board, [], "new")
+                from muse_swarm.ops import send as ops_send
+                ops_send(runtime, team_id, channel_id, board, [], "new")
                 print("已发到频道")
             return 0
         if args.command == "role":
@@ -595,6 +597,7 @@ def _work_command(args: argparse.Namespace) -> int:
         if args.command == "upload":
             return cmd_upload(args)
         if args.command == "send":
+            from muse_swarm.ops import send
             people = _parse_mentions(args.mention)
             mode = "reply" if args.reply else "new"
             send(
