@@ -68,6 +68,22 @@ def cmd_discord_apply(args: argparse.Namespace) -> int:
     path = Path(os.environ.get("MUSE_CONFIG") or "config.json")
     data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     token = (os.environ.get("MUSE_DISCORD_TOKEN") or "").strip()
+    token_file = (os.environ.get("MUSE_DISCORD_TOKEN_FILE") or "").strip()
+    if not token and token_file:
+        tf = Path(token_file)
+        if tf.is_file():
+            token = tf.read_text(encoding="utf-8").strip()
+            try:
+                tf.unlink()
+            except OSError:
+                pass
+    # Strip "Bot " prefix if the human pasted it.
+    if token.lower().startswith("bot "):
+        token = token[4:].strip()
+    # Reject obvious surrogates / placeholders from connector vaults.
+    if token and (len(token) < 40 or "surrogate" in token.lower() or token.startswith("{{")):
+        print("token 看起来是占位符而不是 Discord bot token。请让人类在私聊贴原值。", file=sys.stderr)
+        return 1
     guild = (os.environ.get("MUSE_DISCORD_GUILD") or "").strip()
     channel = (os.environ.get("MUSE_DISCORD_CHANNEL") or "").strip()
     if token:

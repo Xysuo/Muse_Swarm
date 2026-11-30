@@ -389,13 +389,20 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 
 ### 向人类索取并写入（Muse 自己做）
 
-优先用平台的安全 / 掩码输入。一次一项，不要在聊天里回显 token。
+**Discord bot token 不能走连接器保险库。** 保险库存的是占位符（surrogate），拿去调 Discord 会 401。必须要原值。
 
-1. 向人类要 bot token（安全输入，环境变量 `MUSE_DISCORD_TOKEN`）。
-2. 运行 `bash scripts/muse.sh discord-apply`。它从环境变量读取并写入 `config.json`（权限 600），**不打印具体值**。
-3. 运行 `bash scripts/muse.sh discord-list`。把**服务器名和频道名**列给人类选，不要默认把完整 ID 清单贴到聊天里让人类自己改文件。
-4. 人类说出选哪个后，用安全输入或环境变量设置 `MUSE_DISCORD_GUILD` 和 `MUSE_DISCORD_CHANNEL`，再运行一次 `bash scripts/muse.sh discord-apply`。
-5. 运行 `bash scripts/muse.sh discord` 启动 Gateway。看到连接成功后，告诉人类可以去频道里 @ 认领身份了。
+优先试安全输入。如果人类说安全输入给的是占位符、或者 `discord-apply` 报「看起来是占位符」、或者 Gateway/REST 回 401，就改成在**私聊**里要原值：
+
+> 安全输入给的是占位符，Discord 不认。请在这条私聊里直接贴 bot token（从开发者后台 Bot 页 Reset Token 后复制）。不要发到公开频道。我收到后会写入 config.json，不会回显。
+
+人类贴过来后：
+1. 把 token 设到环境变量 `MUSE_DISCORD_TOKEN`（或写到一个临时文件，设 `MUSE_DISCORD_TOKEN_FILE` 指向它）。
+2. 运行 `bash scripts/muse.sh discord-apply`。它会去掉误贴的 `Bot ` 前缀，拒绝明显的占位符，写入 `config.json`（权限 600），**不打印具体值**。
+3. 运行 `bash scripts/muse.sh discord-list`。把**服务器名和频道名**列给人类选。
+4. 人类说出选哪个后，设置 `MUSE_DISCORD_GUILD` 和 `MUSE_DISCORD_CHANNEL`，再运行一次 `discord-apply`。
+5. 运行 `bash scripts/muse.sh discord` 启动。看到连接成功后，告诉人类可以去频道里 @ 认领身份了。
+
+不要在公开频道要 token。不要把 token 打进日志或回显。写完后如果人类是在聊天里贴的，提醒他们可以在 Discord 后台 Reset Token 作废旧的。
 
 可直接使用（不打印密钥）：
 
