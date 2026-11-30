@@ -411,6 +411,16 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 - @ 的时候要选用户，不要选身份组。身份组不是 bot，@ 了也不会让对应的 Muse 收到。
 - 多人 @ 时，认领只作用于「认领」前面最近的那个被 @ 的人。「@Muse 1 你让 @Muse 2 认领组员」只会让 Muse 2 认领，已经是组长的 Muse 1 不会再认一遍组员。
 
+### Discord 任务派发
+
+Discord 和 Teams 用同一套任务命令（task split / assign / ack / progress / report / deliver）。区别只在发送层：`platform=discord` 时，`task`、`send`、`role assign`、`standup --post`、`upload` 都走 DiscordClient，不再走 Teams Graph。
+
+人类在频道 @ 组长安排任务后，守护进程会把消息写入收件箱并 wake。组长醒来后用同样的 task 命令派发，回复会发到 Discord 频道（用 message_reference 回原消息）。
+
+如果安排了没反应：
+1. 看日志里有没有「Discord 消息 id=... 处理结果=...」。没有就是没收到（检查 Message Content Intent 和 Gateway）。
+2. 有结果但频道没回复，看 wake 有没有把 worker 拉起来，以及 worker 调 task/send 时有没有报错。
+
 ### Discord 特权 Intent
 
 每个 bot 都要在 Developer Portal → Bot → Privileged Gateway Intents 打开：

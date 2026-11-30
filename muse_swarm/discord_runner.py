@@ -58,7 +58,8 @@ class DiscordRunner:
                 return
             team_id = guild or (self.settings.channels[0].team_id if self.settings.channels else "")
             try:
-                self.handler.handle(message, team_id, channel_id, now=datetime.now(timezone.utc))
+                result = self.handler.handle(message, team_id, channel_id, now=datetime.now(timezone.utc))
+                logger.info("Discord 消息 id=%s 处理结果=%s", message.get("id"), result)
             except Exception:
                 logger.exception("Discord 消息处理失败 id=%s", message.get("id"))
 

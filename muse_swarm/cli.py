@@ -392,6 +392,15 @@ def _graph(settings, authenticator: Authenticator) -> GraphClient:
     return GraphClient(settings.graph_base, provider)
 
 
+def _client(settings):
+    """Return the platform client. Discord uses DiscordClient; Teams uses Graph."""
+    if getattr(settings, "platform", "teams") == "discord" and settings.discord_token:
+        from muse_swarm.discord_client import DiscordClient
+        return DiscordClient(settings.discord_token, guild_id=settings.discord_guild_id)
+    settings.require_app()
+    return _graph(settings, Authenticator(settings))
+
+
 def _add_channel_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--team", default="")
     parser.add_argument("--channel", default="")
@@ -560,12 +569,11 @@ def _work_command(args: argparse.Namespace) -> int:
             raise OpsError("还不知道本机账号。请先 login 并 start，让守护进程记下自己的 id。")
         team_id, channel_id = resolve_channel(settings, args.team, args.channel)
         graph = None
-        needs_graph = args.command in {"send", "resync", "debug-message"} or (
+        needs_graph = args.command in {"send", "resync", "debug-message", "standup", "upload"} or (
             args.command == "task" and args.task_cmd != "show"
         ) or (args.command == "role" and args.role_cmd == "assign")
         if needs_graph:
-            settings.require_app()
-            graph = _graph(settings, Authenticator(settings))
+            graph = _client(settings)
         runtime = Runtime(settings, state, graph, self_id)
         if args.command == "inbox":
             return _inbox_command(runtime, team_id, channel_id, args.ack)
