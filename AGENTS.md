@@ -404,6 +404,18 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 
 如果日志出现「Gateway 未就绪」或「Invalid connection header」，说明当前环境的出口代理不支持 WebSocket。runner 会自动退回 REST 轮询收消息（能收能发，延迟是轮询间隔，不是实时）。不要在本地改回 discord.py，上游用的是 websockets。
 
+### 把人类加进 owners（Discord）
+
+`owners` 决定谁可以指派组长。Teams 写的是 Azure AD 对象 ID；Discord 写的是 Discord 用户 ID（雪花 ID，纯数字）。
+
+1. 让人类在已配置的频道发一条消息（任意内容）。
+2. 运行 `bash scripts/muse.sh discord-authors`。它列出最近发言的非自己的人，格式 `名字  id=数字`。
+3. 把人类的 id 设到环境变量 `MUSE_OWNERS`（多个用逗号），再运行 `bash scripts/muse.sh discord-apply`。它会写入 `config.json` 的 `owners`。
+4. 告诉人类：现在可以在频道里 `@Muse 担任组长` 了。
+
+如果人类知道自己的 Discord ID（开发者模式 → 右键自己的头像 → 复制用户 ID），也可以直接给，跳过第 1-2 步。
+
+
 
 不要在公开频道要 token。不要把 token 打进日志或回显。写完后如果人类是在聊天里贴的，提醒他们可以在 Discord 后台 Reset Token 作废旧的。
 

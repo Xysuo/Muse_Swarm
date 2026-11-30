@@ -52,6 +52,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("discord", help="以 Discord Gateway 模式运行")
     sub.add_parser("discord-apply", help="从环境变量写入 Discord 配置（不打印密钥）")
     sub.add_parser("discord-list", help="列出已加入的服务器和频道名称")
+    authors = sub.add_parser("discord-authors", help="list recent human authors for owners")
+    authors.set_defaults(func=cmd_discord_authors)
     _add_work_parsers(sub)
     return parser
 
@@ -133,6 +135,44 @@ def cmd_discord_list(args: argparse.Namespace) -> int:
             continue
         for c in channels:
             print(f"  频道: {c['displayName']}  channel_id={c['id']}")
+    return 0
+
+
+def cmd_discord_authors(args: argparse.Namespace) -> int:
+    """List recent human authors in the configured channel so the human can be added to owners."""
+    from muse_swarm.discord_client import DiscordClient
+
+    settings = load_settings()
+    if not settings.discord_token or not settings.channels:
+        print("缺少 discord_token 或频道。先完成 discord-apply。", file=sys.stderr)
+        return 1
+    client = DiscordClient(settings.discord_token)
+    me = client.get_me()
+    self_id = str(me.get("id") or "")
+    ref = settings.channels[0]
+    try:
+        messages = client.list_messages(ref.team_id, ref.channel_id, top=50)
+    except Exception as exc:
+        print(f"读取消息失败：{exc}", file=sys.stderr)
+        return 1
+    seen: dict[str, str] = {}
+    for msg in messages:
+        author = (msg.get("from") or {}).get("user") or {}
+        uid = str(author.get("id") or "")
+        name = str(author.get("displayName") or uid)
+        if not uid or uid == self_id:
+            continue
+        # Skip other bots by checking if the raw had bot flag; normalized doesn't carry it,
+        # so we just list unique non-self authors.
+        seen.setdefault(uid, name)
+    if not seen:
+        print("频道里还没有其他人类发言。请让人类在频道发一条消息，再运行一次。")
+        return 0
+    print("最近发言的人（可写入 owners）：")
+    for uid, name in seen.items():
+        print(f"  {name}  id={uid}")
+    print("把选中的 id 设到环境变量 MUSE_OWNERS 后运行：bash scripts/muse.sh discord-apply")
+    print("或直接编辑 config.json 的 owners 数组。")
     return 0
 
 
