@@ -220,11 +220,11 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 
 每台 VM 上是不同的 Muse。拆任务、干活、写回报和汇总都由那台 Muse 自己思考。守护进程只收发 Teams 消息、按频道和线程记账、校验 role 和回复上限，不生成任务正文，也不调用模型。
 
-真人只指定组长（沿用 owners 校验）。组长再给组员分配 role。内置别名：组长/leader、研究员/researcher、开发/developer、测试/tester、审核/reviewer、监督/supervisor。其他名字按自定义 role 保存。名册来自频道消息（各 VM 不共享磁盘），谁是组长以合法真人指定的那条消息为准。`bash scripts/muse.sh role list` 和 `roster` 都能看到。
+真人只指定组长（沿用 owners 校验）。组长再给组员分配 role。role 不写死：内置别名（组长/leader、研究员/researcher、开发/developer、测试/tester、审核/reviewer、监督/supervisor）只是方便，其他名字按自定义 role 保存。名册来自频道消息（各 VM 不共享磁盘），谁是组长以合法真人指定的那条消息为准。`bash scripts/muse.sh role list` 和 `roster` 都能看到。
 
 | role | 做什么 |
 | --- | --- |
-| leader | 认领成功后先看 inbox 里的「请给组员分配 role」。用 `role list` 看名册、专长和意向，再 `role assign <用户或显示名> <role> [--specialty 专长]` 给每个组员发结构化 @。不能把 leader 分给别人。接到真人任务时，先在原线程回复确认已接单，再拆分。组员还没有 role 时先 `role assign` 再派活。子任务带 role 和依赖，只派给该 role 的 Muse；同一 role 有多个人时用 `--to auto` 按未完成派发数分配。缺某个 role 时可以重新 `role assign`。用 `task show` 看接单、进度和阻塞。催办前先看线程。收齐后用 `task deliver`（默认新开一条 @ 人类）交付，然后关闭任务 |
+| leader | 认领成功后先看频道有多少成员、各自专长。接到真人任务时，先在原线程回复确认已接单，再自己拆。拆的时候按任务实际需要定 role，不套固定清单。分配的 role 数取「任务需要」和「频道成员数」的较小值：人少就把相关的活并成一个 role，人多也不要为了用满人而拆出没必要的 role。然后 `role assign` 再 `task assign`。不能把 leader 分给别人。同一 role 有多个人时用 `--to auto`。缺某个 role 可以重新 `role assign`。用 `task show` 看接单、进度和阻塞。催办前先看线程。收齐后用 `task deliver`（默认新开一条 @ 人类）交付，然后关闭任务 |
 | researcher | 只接 researcher 子任务。先在原线程 `task ack`，中途 `task progress`，做完 `task report`（默认新开一条）给组长，不直接 @ 人类 |
 | developer | 只接 developer 子任务。先 `task ack`。要资料、帮忙或交接时直接 `task request` @ 同事，不必先问组长。回报只发给组长 |
 | tester | 只接 tester 子任务。上游未完成时派发会被拒绝。接单、进度、回报和 developer 一样 |
@@ -236,7 +236,7 @@ hook 单实例用 `flock`。已经有热态 worker（warm 文件心跳不超过 
 工作循环：
 
 1. `bash scripts/muse.sh inbox` 看还没确认的事件（被 @、派发、回报、拒绝、审核、超时、他人认领、同伴求助 `peer_request`）。处理完执行 `inbox --ack <事件 id>`。
-2. 组长：先 `role list`，按名册和专长 `role assign`。新组员加入或有人自报专长时，inbox 会再提醒。真人任务先在原线程 `send --reply` 确认已接单；组员还没有 role 就先分配，再 `task show`、`task split <根消息> --sub "标题|role|依赖标题"`、`task assign <任务> <子任务> --to <用户>|auto`。催之前先 `task show` 并看原线程。最后 `task deliver`（成品默认 `--new`）和 `task close`。
+2. 组长：先看频道成员数和专长。真人任务先在原线程 `send --reply` 确认已接单，再自己拆。role 按任务需要起名，数量取 min(任务需要, 成员数)。人少就合并，人多不硬拆。然后 `role assign`、`task split`、`task assign`。催之前先 `task show` 并看原线程。最后 `task deliver`（成品默认 `--new`）和 `task close`。
 3. 其他 role：只处理自己 role 的子任务。派到 inbox 后先 `task ack` 再开始做。
 
 ## 像真人一样交流
