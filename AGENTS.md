@@ -460,12 +460,13 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 
 ### Discord 收消息实时，处理仍走收件箱
 
-Gateway 实时只保证「收到」。处理是另一个进程（worker），可能在忙或重启，所以事件先落盘到收件箱，再叫醒。
+Gateway 实时只保证「收到」。处理是另一个进程（worker），可能在忙或冷启动，所以事件先落盘到收件箱，再由 hook 叫醒。
 
-- 配了 `wake_command`：写收件箱时当场叫醒，不等轮询。日志会打「已写并叫醒」。
-- 没配：靠 `scripts/hooks/muse-swarm-watch.sh` 每 5 秒扫收件箱叫醒。这个 hook 不绑平台。切到 Discord 后如果停了，消息进收件箱但没人被叫。日志会打「等待 hook 叫醒」。
+真正叫醒 worker 的是 hook runner：它读 hook 脚本打出来的 `wake` 行。`wake_command` 是在 Gateway 进程里跑一条 shell，输出只进日志，hook runner 读不到，配了也叫不醒。不要配，日志也不会再谎报「已写并叫醒」。
 
-自然语言任务以 `mention` 事件进收件箱，worker 醒来后自己认出来再拆、再派。要低延迟就配 `wake_command`；hook 当兜底。
+现在起作用的是 inbox hook（`scripts/hooks/muse-swarm-watch.sh` 或你自己的 Discord 收件箱 hook），不绑平台，每几秒扫一次收件箱。切到 Discord 后如果停了，消息进收件箱但没人被叫。
+
+感觉慢通常是 worker 冷启动（大约 3 分钟），不是 hook 那几秒。自然语言任务以 `mention` 事件进收件箱，worker 醒来后自己认出来再拆、再派。
 
 ### Discord 任务派发
 

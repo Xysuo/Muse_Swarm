@@ -881,10 +881,9 @@ class Handler:
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
         )
-        if self.wake_command:
-            logger.info("收件箱事件已写并叫醒 kind=%s id=%s", kind, message_id)
-        else:
-            logger.info("收件箱事件已写，等待 hook 叫醒 kind=%s id=%s", kind, message_id)
+        # wake_command 只是在本进程跑一条 shell，输出进日志，hook runner 读不到，
+        # 叫不醒 worker。真正叫醒的是 hook 脚本打出的 wake 行。
+        logger.info("收件箱事件已写，等 hook 叫醒 kind=%s id=%s", kind, message_id)
 
     def _apply_member_update(
         self,
