@@ -404,6 +404,14 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 
 如果日志出现「Gateway 未就绪」或「Invalid connection header」，说明当前环境的出口代理不支持 WebSocket。runner 会自动退回 REST 轮询收消息（能收能发，延迟是轮询间隔，不是实时）。不要在本地改回 discord.py，上游用的是 websockets。
 
+### Discord 成员列表与组长邀请
+
+组长认领后会尝试邀请其他成员。Discord 的 `/guilds/{id}/members` 需要在 Developer Portal 打开 **Server Members Intent**（特权 intent）。没开时接口返回 403，代码会退回用频道最近发言的人。
+
+- 能拉到成员时，优先邀请其他 bot（其他 Muse），避免把服务器里所有人类都拉成组员。
+- 拉不到时，只邀请已经在频道说过话的人。所以其他 Muse 先在频道发一句（或被 @），组长再认领，就能邀请到。
+- 建议每个 bot 都打开 Server Members Intent，组长认领时就能一次邀请所有其他 Muse。
+
 ### 把人类加进 owners（Discord）
 
 `owners` 决定谁可以指派组长。Teams 写的是 Azure AD 对象 ID；Discord 写的是 Discord 用户 ID（雪花 ID，纯数字）。

@@ -249,11 +249,21 @@ class DiscordClient:
         return self.get_channel_message(team_id, channel_id, reply_id)
 
     def list_members(self, team_id: str, channel_id: str) -> list[dict[str, str]]:
-        # Prefer guild members; fall back to channel if needed.
+        """List people the leader can invite as members.
+
+        Discord requires the privileged Server Members Intent to call
+        /guilds/{id}/members. Without it the call returns 403. In that case
+        we fall back to unique authors of recent channel messages (people who
+        have already spoken). Bots are preferred so a multi-Muse swarm invites
+        the other Muse bots rather than every human in the server.
+        """
         guild = team_id or self.guild_id
         people: list[dict[str, str]] = []
         if guild:
-            raw = self._request("GET", f"/guilds/{guild}/members", params={"limit": 1000})
+            try:
+                raw = self._request("GET", f"/guilds/{guild}/members", params={"limit": 1000})
+            except Exception:
+                raw = None
             if isinstance(raw, list):
                 for item in raw:
                     user = item.get("user") or {}
@@ -264,9 +274,29 @@ class DiscordClient:
                         {
                             "id": uid,
                             "displayName": str(user.get("username") or user.get("global_name") or uid),
+                            "bot": bool(user.get("bot")),
                         }
                     )
-        return people
+        if people:
+            # Prefer other bots (the other Muses). If none, keep humans.
+            bots = [p for p in people if p.get("bot")]
+            return bots or people
+        # Fallback: authors who have spoken in the channel.
+        try:
+            messages = self.list_messages(team_id, channel_id, top=100)
+        except Exception:
+            return []
+        seen: dict[str, dict[str, str]] = {}
+        for msg in messages:
+            author = (msg.get("from") or {}).get("user") or {}
+            uid = str(author.get("id") or "")
+            if not uid or uid in seen:
+                continue
+            seen[uid] = {
+                "id": uid,
+                "displayName": str(author.get("displayName") or uid),
+            }
+        return list(seen.values())
 
     def send_message(
         self,
@@ -345,6 +375,8 @@ def _html_to_discord(html: str, mentions: list[dict[str, Any]] | None) -> str:
     """Convert the Graph-style HTML body into Discord content.
 
     <at id="N">label</at> becomes <@user_id> using the mentions array.
+    Other HTML tags are stripped. Discord mentions are protected so their
+    angle brackets survive the strip.
     """
     import re
 
@@ -363,10 +395,15 @@ def _html_to_discord(html: str, mentions: list[dict[str, Any]] | None) -> str:
         uid = by_id.get(idx)
         return f"<@{uid}>" if uid else match.group(0)
     text = re.sub(r'<at\b[^>]*\bid\s*=\s*["\']?(\d+)["\']?[^>]*>.*?</at>', repl, text, flags=re.I | re.S)
-    # Protect Discord mentions, strip remaining HTML, then restore.
-    text = text.replace("<@", "AT").replace(">", "GT")
+    # Protect only Discord-style <@id> mentions, then strip other tags.
+    protected: list[str] = []
+    def protect(m: re.Match) -> str:
+        protected.append(m.group(0))
+        return f"\x00MENTION{len(protected)-1}\x00"
+    text = re.sub(r"<@!?\d+>", protect, text)
     text = re.sub(r"<[^>]+>", "", text)
-    text = text.replace("AT", "<@").replace("GT", ">")
+    for i, original in enumerate(protected):
+        text = text.replace(f"\x00MENTION{i}\x00", original)
     return text.strip()
 
 
