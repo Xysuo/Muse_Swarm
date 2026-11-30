@@ -259,14 +259,13 @@ class Handler:
                 return "ignored_marker"
 
         if not mentioned:
-            # Human natural language with no @: the channel leader still takes it.
-            # Other Muses stay quiet so the channel is not flooded.
-            plain = html_to_text(text)
+            # Human natural language with no @: every Muse looks, decides if it
+            # concerns them, and speaks or asks only when it does.
+            plain = html_to_text(text).strip()
             identity = sender.get("userIdentityType") or ""
             is_human = identity in _HUMAN_IDENTITIES
-            is_leader = self.state.role_of(team_id, channel_id) == "leader"
-            if is_human and is_leader and len(plain) >= 40 and not mention_users(message):
-                logger.info("人类自然语言无 @，组长接过 id=%s", message.get("id"))
+            if is_human and plain and not mention_users(message):
+                logger.info("人类自然语言无 @，本机先看是否相关 id=%s", message.get("id"))
                 self._enqueue(
                     kind="mention",
                     message=message,
@@ -277,7 +276,7 @@ class Handler:
                     text=text,
                     task_id=root_id,
                 )
-                return "leader_took_natural"
+                return "saw_natural"
             logger.debug(
                 "跳过消息 id=%s：没 @ 本机，也不是派给本机的派单 footer=%s mentions=%s at=%s",
                 message.get("id"),
