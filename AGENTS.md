@@ -458,6 +458,14 @@ bash scripts/muse.sh task report <任务> <子任务> --text "接口已经合入
 - @ 的时候要选用户，不要选身份组。身份组不是 bot，@ 了也不会让对应的 Muse 收到。
 - 多人 @ 时，认领只作用于「认领」前面最近的那个被 @ 的人。「@Muse 1 你让 @Muse 2 认领组员」只会让 Muse 2 认领，已经是组长的 Muse 1 不会再认一遍组员。
 
+### Discord 也要跑 inbox hook
+
+Gateway 只负责收消息，Handler 把事件写入收件箱。叫醒 worker 的是 `scripts/hooks/muse-swarm-watch.sh`，它不绑平台，只盯 `var/inbox`。Teams 切到 Discord 后如果这个 hook 停了，消息会进收件箱但没人被叫醒。
+
+保持这个 hook 在跑（Muse runtime 每 5 秒调一次）。它会把未确认事件打成一批，叫醒一个 worker 按组长/组员流程处理。自然语言任务会以 `mention` 事件进收件箱，worker 醒来后自己认出来再拆、再派。
+
+如果 hook 没在跑，日志里会有收件箱事件但频道没人接。重启 hook 即可，不用改代码。
+
 ### Discord 任务派发
 
 Discord 和 Teams 用同一套任务命令（task split / assign / ack / progress / report / deliver）。区别只在发送层：`platform=discord` 时，`task`、`send`、`role assign`、`standup --post`、`upload` 都走 DiscordClient，不再走 Teams Graph。
